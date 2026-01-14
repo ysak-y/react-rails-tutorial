@@ -1,314 +1,716 @@
-# Lesson 1: 開発環境のセットアップ
+# Lesson 1: エンタープライズ開発環境のセットアップ
 
 ## このレッスンで学ぶこと
 
-- Rubyのインストールと設定
-- Ruby on Railsのインストール
-- Node.jsとnpmのインストール
-- PostgreSQLのインストール
-- VSCodeの設定と推奨拡張機能
-- プロジェクトの初期構成
+- Docker / Docker Compose による統一開発環境の構築
+- asdf によるランタイムバージョン管理
+- EditorConfig / Prettier / RuboCop によるコードスタイル統一
+- Git Hooks（pre-commit）による品質ゲート
+- IDE設定の共有とチーム開発のベストプラクティス
+
+## なぜ開発環境の統一が重要なのか
+
+エンタープライズ開発では、複数の開発者が同じコードベースで作業します。以下の問題を防ぐために、開発環境の統一は必須です：
+
+- 「自分のマシンでは動くのに...」問題の解消
+- コードスタイルの不統一によるレビューコストの増加
+- 環境差異によるバグの混入
+- 新規メンバーのオンボーディング時間の短縮
 
 ## 前提条件
 
-- macOS、Linux、またはWindows（WSL2推奨）
-- コマンドラインの基本操作ができること
+- macOS、Linux、または Windows（WSL2必須）
+- 管理者権限でソフトウェアをインストールできること
+- 基本的なコマンドライン操作ができること
 
 ---
 
-## Step 1: Homebrewのインストール（macOSの場合）
+## Step 1: Docker Desktop のインストール
 
-macOSを使っている場合、Homebrewをインストールします。Homebrewは様々なソフトウェアを簡単にインストールできるパッケージマネージャーです。
+Docker は開発環境をコンテナとしてパッケージ化し、チーム全員が同一の環境で開発できるようにします。
+
+### macOS / Windows
+
+[Docker Desktop](https://www.docker.com/products/docker-desktop/) をダウンロードしてインストールします。
+
+### Linux (Ubuntu/Debian)
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+# 古いバージョンを削除
+sudo apt-get remove docker docker-engine docker.io containerd runc
+
+# 必要なパッケージをインストール
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg
+
+# Docker の公式GPGキーを追加
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+
+# リポジトリを設定
+echo \
+  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
+  $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
+  sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+# Docker Engine をインストール
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+# sudo なしで docker を実行できるようにする
+sudo usermod -aG docker $USER
+newgrp docker
 ```
 
-インストール後、Homebrewが正しくインストールされたか確認します：
+### 動作確認
 
 ```bash
-brew --version
-```
+docker --version
+# => Docker version 24.x.x, build xxxxxxx
 
-バージョン番号が表示されれば成功です。
+docker compose version
+# => Docker Compose version v2.x.x
+```
 
 ---
 
-## Step 2: Rubyのインストール
+## Step 2: asdf によるランタイム管理
 
-### rbenvを使ったRubyのインストール
+asdf は複数の言語・ツールのバージョンを一元管理できるツールです。`.tool-versions` ファイルでプロジェクトごとのバージョンを固定できます。
 
-rbenvはRubyのバージョン管理ツールです。プロジェクトごとに異なるバージョンのRubyを使い分けることができます。
+### asdf のインストール
 
-**macOSの場合：**
 ```bash
-brew install rbenv ruby-build
+# macOS
+brew install asdf
+
+# Linux
+git clone https://github.com/asdf-vm/asdf.git ~/.asdf --branch v0.14.0
 ```
 
-**Ubuntuの場合：**
+### シェル設定
+
+**bash (~/.bashrc):**
 ```bash
-sudo apt update
-sudo apt install -y rbenv
-```
-
-### rbenvの初期設定
-
-シェルの設定ファイルに以下を追加します。
-
-**bashの場合（~/.bashrc）：**
-```bash
-echo 'eval "$(rbenv init -)"' >> ~/.bashrc
+echo '. "$HOME/.asdf/asdf.sh"' >> ~/.bashrc
+echo '. "$HOME/.asdf/completions/asdf.bash"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-**zshの場合（~/.zshrc）：**
+**zsh (~/.zshrc):**
 ```bash
-echo 'eval "$(rbenv init -)"' >> ~/.zshrc
+echo '. "$HOME/.asdf/asdf.sh"' >> ~/.zshrc
 source ~/.zshrc
 ```
 
-### Ruby 3.2のインストール
+### プラグインのインストール
 
 ```bash
-rbenv install 3.2.2
-rbenv global 3.2.2
+# Ruby
+asdf plugin add ruby
+
+# Node.js
+asdf plugin add nodejs
+
+# PostgreSQL クライアント（ローカル開発用）
+asdf plugin add postgres
 ```
 
-インストールの確認：
-```bash
-ruby -v
-# => ruby 3.2.2 (2023-03-30 revision e51014f9c0) [arm64-darwin22]
-```
-
----
-
-## Step 3: Ruby on Railsのインストール
-
-RubyがインストールできたらRailsをインストールします。
+### Ruby と Node.js のインストール
 
 ```bash
-gem install rails -v 7.1.2
-```
+# Ruby 3.3 のインストール
+asdf install ruby 3.3.0
+asdf global ruby 3.3.0
 
-インストールの確認：
-```bash
-rails -v
-# => Rails 7.1.2
-```
+# Node.js 22 LTS のインストール
+asdf install nodejs 22.11.0
+asdf global nodejs 22.11.0
 
----
-
-## Step 4: Node.jsのインストール
-
-Reactの開発にはNode.jsが必要です。nvmを使ってNode.jsをインストールします。
-
-### nvmのインストール
-
-```bash
-curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.0/install.sh | bash
-```
-
-ターミナルを再起動するか、以下を実行：
-```bash
-source ~/.bashrc  # または source ~/.zshrc
-```
-
-### Node.js 20のインストール
-
-```bash
-nvm install 20
-nvm use 20
-nvm alias default 20
-```
-
-インストールの確認：
-```bash
-node -v
-# => v20.x.x
-
-npm -v
-# => 10.x.x
+# 確認
+ruby -v   # => ruby 3.3.0
+node -v   # => v22.11.0
 ```
 
 ---
 
-## Step 5: PostgreSQLのインストール
+## Step 3: プロジェクトディレクトリの作成
 
-PostgreSQLは本番環境でもよく使われる堅牢なデータベースです。
-
-**macOSの場合：**
 ```bash
-brew install postgresql@15
-brew services start postgresql@15
+mkdir -p ~/projects/taskflow
+cd ~/projects/taskflow
+git init
 ```
 
-**Ubuntuの場合：**
+### .tool-versions の作成
+
+プロジェクトルートにバージョン定義ファイルを作成します：
+
 ```bash
-sudo apt install -y postgresql postgresql-contrib libpq-dev
-sudo systemctl start postgresql
-sudo systemctl enable postgresql
+cat > .tool-versions << 'EOF'
+ruby 3.3.0
+nodejs 22.11.0
+EOF
 ```
 
-### PostgreSQLの動作確認
+これにより、このディレクトリに入ると自動的に指定されたバージョンが使用されます。
 
-```bash
-psql --version
-# => psql (PostgreSQL) 15.x
-```
+---
 
-### データベースユーザーの作成（Ubuntuの場合）
+## Step 4: EditorConfig の設定
 
-```bash
-sudo -u postgres createuser -s $(whoami)
+EditorConfig はエディタ間でコーディングスタイルを統一するための設定ファイルです。
+
+**.editorconfig:**
+```ini
+# EditorConfig helps maintain consistent coding styles
+# https://editorconfig.org
+
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 2
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.md]
+trim_trailing_whitespace = false
+
+[*.{yml,yaml}]
+indent_size = 2
+
+[Makefile]
+indent_style = tab
 ```
 
 ---
 
-## Step 6: Gitの設定
+## Step 5: Git 設定とフック
 
-Gitがまだ設定されていない場合は設定します。
+### .gitignore の作成
 
 ```bash
-git config --global user.name "あなたの名前"
-git config --global user.email "your.email@example.com"
+cat > .gitignore << 'EOF'
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Dependencies
+node_modules/
+vendor/bundle/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Logs
+*.log
+logs/
+
+# Build
+dist/
+build/
+tmp/
+
+# Docker
+docker-compose.override.yml
+
+# Coverage
+coverage/
+.nyc_output/
+EOF
 ```
 
-設定の確認：
+### Git Hooks のセットアップ
+
+pre-commit フックを使用して、コミット前に自動的にコード品質チェックを実行します。
+
+**lefthook のインストール（推奨）:**
+
+lefthook は高速で設定が簡単な Git hooks マネージャーです。
+
 ```bash
-git config --list
+# macOS
+brew install lefthook
+
+# npm（クロスプラットフォーム）
+npm install -g @evilmartians/lefthook
+```
+
+**lefthook.yml:**
+```yaml
+# lefthook.yml
+pre-commit:
+  parallel: true
+  commands:
+    rubocop:
+      tags: backend
+      glob: "*.rb"
+      run: |
+        cd taskflow-api && bundle exec rubocop {staged_files} --force-exclusion
+      stage_fixed: true
+
+    eslint:
+      tags: frontend
+      glob: "*.{ts,tsx,js,jsx}"
+      run: |
+        cd taskflow-frontend && npx eslint {staged_files} --fix
+      stage_fixed: true
+
+    prettier:
+      tags: frontend
+      glob: "*.{ts,tsx,js,jsx,json,css,md}"
+      run: |
+        cd taskflow-frontend && npx prettier --write {staged_files}
+      stage_fixed: true
+
+pre-push:
+  parallel: true
+  commands:
+    backend-tests:
+      tags: backend
+      run: |
+        cd taskflow-api && bundle exec rspec --fail-fast
+
+    frontend-tests:
+      tags: frontend
+      run: |
+        cd taskflow-frontend && npm run test -- --run
+
+commit-msg:
+  commands:
+    validate:
+      run: |
+        # Conventional Commits 形式を検証
+        if ! head -1 {1} | grep -qE "^(feat|fix|docs|style|refactor|test|chore)(\(.+\))?: .{1,50}"; then
+          echo "Commit message must follow Conventional Commits format:"
+          echo "  type(scope): description"
+          echo ""
+          echo "Types: feat, fix, docs, style, refactor, test, chore"
+          exit 1
+        fi
+```
+
+フックを有効化：
+
+```bash
+lefthook install
 ```
 
 ---
 
-## Step 7: VSCodeの設定
+## Step 6: Docker Compose 開発環境
 
-### 推奨拡張機能
+### docker-compose.yml の作成
 
-以下の拡張機能をインストールすることをお勧めします：
+```yaml
+# docker-compose.yml
+services:
+  # PostgreSQL データベース
+  db:
+    image: postgres:16-alpine
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_USER: taskflow
+      POSTGRES_PASSWORD: taskflow_dev
+      POSTGRES_DB: taskflow_development
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
-**Ruby/Rails開発用：**
-- **Ruby LSP** - Rubyの言語サポート
-- **Rails** - Railsのシンタックスハイライト
-- **endwise** - Rubyのendを自動補完
+  # Redis キャッシュ/セッション/ジョブキュー
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
-**React/JavaScript開発用：**
-- **ES7+ React/Redux/React-Native snippets** - Reactのスニペット
-- **Prettier - Code formatter** - コードフォーマッター
-- **ESLint** - JavaScriptのリンター
-- **Tailwind CSS IntelliSense** - TailwindCSSの補完
+  # Rails API（開発用）
+  api:
+    build:
+      context: ./taskflow-api
+      dockerfile: Dockerfile.dev
+    volumes:
+      - ./taskflow-api:/app
+      - bundle_cache:/usr/local/bundle
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgres://taskflow:taskflow_dev@db:5432/taskflow_development
+      REDIS_URL: redis://redis:6379/0
+      RAILS_ENV: development
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    stdin_open: true
+    tty: true
 
-**その他：**
-- **GitLens** - Git履歴の可視化
-- **Thunder Client** - API テストツール
+  # React フロントエンド（開発用）
+  frontend:
+    build:
+      context: ./taskflow-frontend
+      dockerfile: Dockerfile.dev
+    volumes:
+      - ./taskflow-frontend:/app
+      - node_modules:/app/node_modules
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_URL: http://localhost:3000
+    depends_on:
+      - api
 
-### VSCodeの設定
+  # メールテスト用 (開発環境)
+  mailhog:
+    image: mailhog/mailhog
+    ports:
+      - "1025:1025"  # SMTP
+      - "8025:8025"  # Web UI
 
-`Cmd + ,`（または`Ctrl + ,`）で設定を開き、以下を設定：
+volumes:
+  postgres_data:
+  redis_data:
+  bundle_cache:
+  node_modules:
+```
 
+### 開発用 Dockerfile（Rails API）
+
+**taskflow-api/Dockerfile.dev:**
+```dockerfile
+FROM ruby:3.3-slim
+
+# 必要なパッケージのインストール
+RUN apt-get update -qq && \
+    apt-get install -y --no-install-recommends \
+    build-essential \
+    libpq-dev \
+    git \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Bundler の設定
+ENV BUNDLE_PATH=/usr/local/bundle \
+    BUNDLE_JOBS=4 \
+    BUNDLE_RETRY=3
+
+# Gemfile をコピーして依存関係をインストール
+COPY Gemfile Gemfile.lock ./
+RUN bundle install
+
+# アプリケーションコードをコピー
+COPY . .
+
+# Rails サーバーを起動
+EXPOSE 3000
+CMD ["bundle", "exec", "rails", "server", "-b", "0.0.0.0"]
+```
+
+### 開発用 Dockerfile（React Frontend）
+
+**taskflow-frontend/Dockerfile.dev:**
+```dockerfile
+FROM node:22-slim
+
+WORKDIR /app
+
+# 依存関係のインストール
+COPY package.json package-lock.json ./
+RUN npm ci
+
+# ソースコードをコピー
+COPY . .
+
+# Vite 開発サーバーを起動
+EXPOSE 5173
+CMD ["npm", "run", "dev", "--", "--host"]
+```
+
+---
+
+## Step 7: Makefile によるタスク自動化
+
+よく使うコマンドを Makefile にまとめることで、チーム全員が同じコマンドを使えます。
+
+**Makefile:**
+```makefile
+.PHONY: help setup up down logs shell-api shell-frontend test lint db-reset
+
+# デフォルトターゲット
+help:
+	@echo "TaskFlow 開発コマンド"
+	@echo ""
+	@echo "環境構築:"
+	@echo "  make setup     - 初期セットアップ"
+	@echo "  make up        - Docker環境を起動"
+	@echo "  make down      - Docker環境を停止"
+	@echo ""
+	@echo "開発:"
+	@echo "  make logs      - ログを表示"
+	@echo "  make shell-api - APIコンテナにシェルアクセス"
+	@echo "  make shell-frontend - フロントエンドコンテナにシェルアクセス"
+	@echo ""
+	@echo "テスト・品質:"
+	@echo "  make test      - 全テストを実行"
+	@echo "  make lint      - リンターを実行"
+	@echo ""
+	@echo "データベース:"
+	@echo "  make db-reset  - データベースをリセット"
+
+# 初期セットアップ
+setup:
+	@echo "==> Git hooks をインストール..."
+	lefthook install
+	@echo "==> Docker イメージをビルド..."
+	docker compose build
+	@echo "==> データベースを初期化..."
+	docker compose run --rm api rails db:create db:migrate db:seed
+	@echo "==> セットアップ完了！ 'make up' で起動できます。"
+
+# Docker環境の起動
+up:
+	docker compose up -d
+	@echo "API: http://localhost:3000"
+	@echo "Frontend: http://localhost:5173"
+	@echo "MailHog: http://localhost:8025"
+
+# Docker環境の停止
+down:
+	docker compose down
+
+# ログ表示
+logs:
+	docker compose logs -f
+
+# APIコンテナにシェルアクセス
+shell-api:
+	docker compose exec api bash
+
+# フロントエンドコンテナにシェルアクセス
+shell-frontend:
+	docker compose exec frontend sh
+
+# 全テスト実行
+test:
+	docker compose exec api bundle exec rspec
+	docker compose exec frontend npm run test -- --run
+
+# リンター実行
+lint:
+	docker compose exec api bundle exec rubocop
+	docker compose exec frontend npm run lint
+
+# データベースリセット
+db-reset:
+	docker compose exec api rails db:drop db:create db:migrate db:seed
+```
+
+---
+
+## Step 8: VS Code 推奨設定
+
+チーム全員が同じエディタ設定を使用するために、設定ファイルをリポジトリに含めます。
+
+**.vscode/settings.json:**
 ```json
 {
   "editor.formatOnSave": true,
+  "editor.defaultFormatter": "esbenp.prettier-vscode",
+  "editor.codeActionsOnSave": {
+    "source.fixAll.eslint": "explicit"
+  },
   "editor.tabSize": 2,
-  "files.trimTrailingWhitespace": true
+  "files.trimTrailingWhitespace": true,
+  "files.insertFinalNewline": true,
+
+  "[ruby]": {
+    "editor.defaultFormatter": "Shopify.ruby-lsp",
+    "editor.formatOnSave": true
+  },
+
+  "[typescript]": {
+    "editor.defaultFormatter": "esbenp.prettier-vscode"
+  },
+
+  "[typescriptreact]": {
+    "editor.defaultFormatter": "esbenp.prettier-vscode"
+  },
+
+  "typescript.preferences.importModuleSpecifier": "relative",
+  "typescript.suggest.autoImports": true
+}
+```
+
+**.vscode/extensions.json:**
+```json
+{
+  "recommendations": [
+    "Shopify.ruby-lsp",
+    "KoichiSasada.vscode-rdbg",
+    "dbaeumer.vscode-eslint",
+    "esbenp.prettier-vscode",
+    "bradlc.vscode-tailwindcss",
+    "ms-azuretools.vscode-docker",
+    "eamodio.gitlens",
+    "EditorConfig.EditorConfig",
+    "usernamehw.errorlens"
+  ]
 }
 ```
 
 ---
 
-## Step 8: プロジェクトディレクトリの作成
+## Step 9: 動作確認
 
-チュートリアル用のディレクトリを作成します。
+### 環境のセットアップ
 
 ```bash
-mkdir ~/taskflow
-cd ~/taskflow
+cd ~/projects/taskflow
+
+# セットアップを実行（後でRailsとReactプロジェクトを作成後に実行）
+# make setup
+
+# 環境を起動
+# make up
 ```
 
-このディレクトリの中に、これから以下の2つのプロジェクトを作成します：
+### 確認項目
 
-```
-taskflow/
-├── taskflow-api/       # Rails API（バックエンド）
-└── taskflow-frontend/  # React（フロントエンド）
-```
+1. **Docker が正常に動作しているか**
+   ```bash
+   docker compose ps
+   ```
+
+2. **asdf でバージョンが正しく設定されているか**
+   ```bash
+   asdf current
+   # ruby          3.3.0
+   # nodejs        22.11.0
+   ```
+
+3. **Git hooks が設定されているか**
+   ```bash
+   ls -la .git/hooks/
+   # pre-commit, pre-push などが存在すること
+   ```
 
 ---
 
-## 動作確認
+## プロジェクト構成
 
-すべてのツールが正しくインストールされているか確認しましょう：
+ここまでのセットアップで、以下のファイル構成になります：
 
-```bash
-# Rubyのバージョン確認
-ruby -v
-
-# Railsのバージョン確認
-rails -v
-
-# Node.jsのバージョン確認
-node -v
-
-# npmのバージョン確認
-npm -v
-
-# PostgreSQLのバージョン確認
-psql --version
-
-# Gitのバージョン確認
-git --version
 ```
-
-すべてのコマンドでバージョン番号が表示されれば、環境構築は完了です！
+taskflow/
+├── .editorconfig
+├── .gitignore
+├── .tool-versions
+├── .vscode/
+│   ├── extensions.json
+│   └── settings.json
+├── docker-compose.yml
+├── lefthook.yml
+├── Makefile
+├── taskflow-api/          # 次のレッスンで作成
+│   └── Dockerfile.dev
+└── taskflow-frontend/     # Lesson 3 で作成
+    └── Dockerfile.dev
+```
 
 ---
 
 ## トラブルシューティング
 
-### rbenvでRubyがインストールできない
+### Docker が起動しない
 
-OpenSSLが必要な場合があります：
 ```bash
-brew install openssl
-RUBY_CONFIGURE_OPTS="--with-openssl-dir=$(brew --prefix openssl)" rbenv install 3.2.2
+# Docker デーモンの状態を確認
+docker info
+
+# 権限エラーの場合（Linux）
+sudo usermod -aG docker $USER
+newgrp docker
 ```
 
-### PostgreSQLに接続できない
+### asdf でインストールに失敗する
 
-サービスが起動しているか確認：
 ```bash
+# 必要な依存関係を確認
+asdf plugin info ruby
+
+# Ruby の場合、追加の依存関係が必要
 # macOS
-brew services list
+brew install openssl libyaml
 
-# Linux
-sudo systemctl status postgresql
+# Ubuntu
+sudo apt-get install -y libssl-dev libyaml-dev
 ```
 
-### パーミッションエラーが出る
+### ポートが使用中
 
-npmのグローバルインストールでエラーが出る場合：
 ```bash
-mkdir ~/.npm-global
-npm config set prefix '~/.npm-global'
-echo 'export PATH=~/.npm-global/bin:$PATH' >> ~/.bashrc
-source ~/.bashrc
+# 使用中のポートを確認
+lsof -i :3000
+lsof -i :5173
+
+# プロセスを終了
+kill -9 <PID>
 ```
 
 ---
 
 ## まとめ
 
-このレッスンでは以下をセットアップしました：
+このレッスンでは以下を設定しました：
 
-- Ruby 3.2 と Rails 7.1
-- Node.js 20 と npm
-- PostgreSQL 15
-- Git
-- VSCodeと推奨拡張機能
+- **Docker Compose**: 開発環境の完全なコンテナ化
+- **asdf**: ランタイムバージョンの統一管理
+- **EditorConfig**: エディタ間でのコーディングスタイル統一
+- **lefthook**: Git hooks による自動品質チェック
+- **Makefile**: チーム共通のコマンドインターフェース
+- **VS Code 設定**: IDE設定の共有
 
-これで開発環境の準備が整いました。次のレッスンでは、Rails APIモードでバックエンドプロジェクトを作成します。
+これらの設定により、チーム開発での環境差異問題を解消し、コード品質を自動的に維持できる基盤が整いました。
+
+---
+
+## チャレンジ課題
+
+1. **Docker Compose の拡張**: `docker-compose.override.yml` を作成して、ローカル固有の設定（ポート変更など）を追加してみましょう
+
+2. **追加の Git hooks**: `commit-msg` フックを追加して、[Conventional Commits](https://www.conventionalcommits.org/) 形式のコミットメッセージを強制してみましょう
+
+3. **CI 用の Docker Compose**: テスト実行用の `docker-compose.test.yml` を作成してみましょう
 
 ---
 
 ## 次のレッスン
 
-[Lesson 2: Rails APIモードの基礎](./lesson-02.md)
+[Lesson 2: Rails API アーキテクチャ](./lesson-02.md) - クリーンアーキテクチャとサービスレイヤーパターンを使用した Rails API プロジェクトを構築します。

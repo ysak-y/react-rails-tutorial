@@ -1,718 +1,1107 @@
-# Lesson 9: UIの改善とバリデーション
+# Lesson 9: プロジェクト・タスク機能実装
 
 ## このレッスンで学ぶこと
 
-- TailwindCSSの導入と活用
-- フロントエンドバリデーションの実装
-- バックエンドエラーの適切な表示
-- ローディング状態の改善
-- トースト通知の実装
+- TanStack Query によるデータフェッチング
+- 楽観的更新（Optimistic Updates）
+- 無限スクロールとページネーション
+- フォーム状態管理（React Hook Form + Zod）
+- リアルタイム更新の基盤
+
+## なぜ TanStack Query なのか
+
+- **キャッシュ管理**: サーバー状態の自動キャッシュ
+- **再フェッチ戦略**: バックグラウンドでのデータ更新
+- **楽観的更新**: 高速なUX体験
+- **デバウンス・無効化**: 効率的なAPI呼び出し
 
 ## 前提条件
 
-- Lesson 8が完了していること
-- プロジェクトとタスクのCRUD機能が動作していること
+- Lesson 8 が完了していること
 
 ---
 
-## Step 1: TailwindCSSのインストール
+## Step 1: プロジェクト API フック
 
-TailwindCSSはユーティリティファーストのCSSフレームワークです。
+**src/hooks/useProjects.ts:**
+```typescript
+import {
+  useQuery,
+  useMutation,
+  useQueryClient,
+  useInfiniteQuery,
+} from '@tanstack/react-query';
+import { apiClient, type ApiResponse } from '@/lib/api/client';
+import { useToast } from '@/hooks/useToast';
 
-```bash
-cd ~/taskflow/taskflow-frontend
-npm install -D tailwindcss postcss autoprefixer
-npx tailwindcss init -p
-```
+// 型定義
+export interface Project {
+  id: number;
+  name: string;
+  description: string | null;
+  status: 'active' | 'archived' | 'deleted';
+  ownerId: number;
+  owner: {
+    id: number;
+    name: string;
+  };
+  tasksCount: number;
+  completedTasksCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
 
----
+export interface CreateProjectInput {
+  name: string;
+  description?: string;
+}
 
-## Step 2: Tailwind設定
+export interface UpdateProjectInput {
+  name?: string;
+  description?: string;
+  status?: 'active' | 'archived';
+}
 
-**tailwind.config.js** を編集：
+interface ProjectFilters {
+  status?: string;
+  q?: string;
+}
 
-```javascript
-/** @type {import('tailwindcss').Config} */
-export default {
-  content: [
-    "./index.html",
-    "./src/**/*.{js,ts,jsx,tsx}",
-  ],
-  theme: {
-    extend: {
-      colors: {
-        primary: {
-          50: '#f0f1f5',
-          100: '#d9dce6',
-          500: '#1a1a2e',
-          600: '#151527',
-          700: '#101020',
-        },
-      },
+// クエリキー
+export const projectKeys = {
+  all: ['projects'] as const,
+  lists: () => [...projectKeys.all, 'list'] as const,
+  list: (filters: ProjectFilters) => [...projectKeys.lists(), filters] as const,
+  details: () => [...projectKeys.all, 'detail'] as const,
+  detail: (id: number) => [...projectKeys.details(), id] as const,
+};
+
+// プロジェクト一覧取得
+export function useProjects(
+  organizationSlug: string,
+  filters: ProjectFilters = {}
+) {
+  return useQuery({
+    queryKey: projectKeys.list(filters),
+    queryFn: async () => {
+      const params = new URLSearchParams();
+      if (filters.status) params.append('status', filters.status);
+      if (filters.q) params.append('q', filters.q);
+
+      const response = await apiClient
+        .get(`api/v1/organizations/${organizationSlug}/projects?${params}`)
+        .json<ApiResponse<Project[]>>();
+
+      return response;
     },
-  },
-  plugins: [],
-}
-```
-
-**src/index.css** を更新：
-
-```css
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
-
-* {
-  box-sizing: border-box;
+    staleTime: 1000 * 60 * 5, // 5分
+  });
 }
 
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen,
-    Ubuntu, Cantarell, 'Open Sans', 'Helvetica Neue', sans-serif;
+// 無限スクロール対応
+export function useInfiniteProjects(
+  organizationSlug: string,
+  filters: ProjectFilters = {}
+) {
+  return useInfiniteQuery({
+    queryKey: [...projectKeys.list(filters), 'infinite'],
+    queryFn: async ({ pageParam = 1 }) => {
+      const params = new URLSearchParams();
+      params.append('page', String(pageParam));
+      params.append('per_page', '20');
+      if (filters.status) params.append('status', filters.status);
+      if (filters.q) params.append('q', filters.q);
+
+      const response = await apiClient
+        .get(`api/v1/organizations/${organizationSlug}/projects?${params}`)
+        .json<ApiResponse<Project[]>>();
+
+      return response;
+    },
+    getNextPageParam: (lastPage) => {
+      if (!lastPage.meta) return undefined;
+      const { currentPage, totalPages } = lastPage.meta;
+      return currentPage < totalPages ? currentPage + 1 : undefined;
+    },
+    initialPageParam: 1,
+  });
 }
 
-/* カスタムコンポーネントクラス */
-@layer components {
-  .btn {
-    @apply px-4 py-2 rounded font-medium transition-colors duration-200;
-  }
+// プロジェクト詳細取得
+export function useProject(organizationSlug: string, projectId: number) {
+  return useQuery({
+    queryKey: projectKeys.detail(projectId),
+    queryFn: async () => {
+      const response = await apiClient
+        .get(`api/v1/organizations/${organizationSlug}/projects/${projectId}`)
+        .json<{ data: Project }>();
 
-  .btn-primary {
-    @apply bg-primary-500 text-white hover:bg-primary-600;
-  }
+      return response.data;
+    },
+    enabled: !!projectId,
+  });
+}
 
-  .btn-secondary {
-    @apply bg-gray-500 text-white hover:bg-gray-600;
-  }
+// プロジェクト作成
+export function useCreateProject(organizationSlug: string) {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
 
-  .btn-danger {
-    @apply bg-red-500 text-white hover:bg-red-600;
-  }
+  return useMutation({
+    mutationFn: async (input: CreateProjectInput) => {
+      const response = await apiClient
+        .post(`api/v1/organizations/${organizationSlug}/projects`, {
+          json: { project: input },
+        })
+        .json<{ data: Project }>();
 
-  .btn-sm {
-    @apply px-3 py-1.5 text-sm;
-  }
+      return response.data;
+    },
+    onSuccess: (newProject) => {
+      // キャッシュに追加
+      queryClient.setQueryData<ApiResponse<Project[]>>(
+        projectKeys.lists(),
+        (old) => {
+          if (!old) return { data: [newProject] };
+          return { ...old, data: [newProject, ...old.data] };
+        }
+      );
 
-  .form-input {
-    @apply w-full px-3 py-2 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent;
-  }
+      toast({
+        title: 'プロジェクトを作成しました',
+        variant: 'success',
+      });
+    },
+    onError: () => {
+      toast({
+        title: 'プロジェクトの作成に失敗しました',
+        variant: 'error',
+      });
+    },
+  });
+}
 
-  .form-label {
-    @apply block mb-1 font-medium text-gray-700;
-  }
+// プロジェクト更新（楽観的更新）
+export function useUpdateProject(organizationSlug: string) {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
 
-  .card {
-    @apply bg-white rounded-lg shadow p-6;
-  }
+  return useMutation({
+    mutationFn: async ({
+      id,
+      ...input
+    }: UpdateProjectInput & { id: number }) => {
+      const response = await apiClient
+        .patch(`api/v1/organizations/${organizationSlug}/projects/${id}`, {
+          json: { project: input },
+        })
+        .json<{ data: Project }>();
+
+      return response.data;
+    },
+    // 楽観的更新
+    onMutate: async (variables) => {
+      await queryClient.cancelQueries({
+        queryKey: projectKeys.detail(variables.id),
+      });
+
+      const previousProject = queryClient.getQueryData<Project>(
+        projectKeys.detail(variables.id)
+      );
+
+      // 楽観的にキャッシュを更新
+      queryClient.setQueryData<Project>(
+        projectKeys.detail(variables.id),
+        (old) => (old ? { ...old, ...variables } : old)
+      );
+
+      return { previousProject };
+    },
+    onError: (err, variables, context) => {
+      // エラー時はロールバック
+      if (context?.previousProject) {
+        queryClient.setQueryData(
+          projectKeys.detail(variables.id),
+          context.previousProject
+        );
+      }
+
+      toast({
+        title: '更新に失敗しました',
+        variant: 'error',
+      });
+    },
+    onSettled: (data, error, variables) => {
+      // 完了後に再フェッチ
+      queryClient.invalidateQueries({
+        queryKey: projectKeys.detail(variables.id),
+      });
+      queryClient.invalidateQueries({
+        queryKey: projectKeys.lists(),
+      });
+    },
+  });
+}
+
+// プロジェクト削除
+export function useDeleteProject(organizationSlug: string) {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+
+  return useMutation({
+    mutationFn: async (id: number) => {
+      await apiClient.delete(
+        `api/v1/organizations/${organizationSlug}/projects/${id}`
+      );
+    },
+    onMutate: async (id) => {
+      await queryClient.cancelQueries({ queryKey: projectKeys.lists() });
+
+      const previousProjects = queryClient.getQueryData<ApiResponse<Project[]>>(
+        projectKeys.lists()
+      );
+
+      // 楽観的に削除
+      queryClient.setQueryData<ApiResponse<Project[]>>(
+        projectKeys.lists(),
+        (old) => {
+          if (!old) return old;
+          return {
+            ...old,
+            data: old.data.filter((p) => p.id !== id),
+          };
+        }
+      );
+
+      return { previousProjects };
+    },
+    onError: (err, id, context) => {
+      if (context?.previousProjects) {
+        queryClient.setQueryData(projectKeys.lists(), context.previousProjects);
+      }
+
+      toast({
+        title: '削除に失敗しました',
+        variant: 'error',
+      });
+    },
+    onSuccess: () => {
+      toast({
+        title: 'プロジェクトを削除しました',
+        variant: 'success',
+      });
+    },
+  });
 }
 ```
 
 ---
 
-## Step 3: バリデーションユーティリティの作成
+## Step 2: タスク API フック
 
-**src/utils/validation.js** (新規作成)
-```javascript
-export const validateEmail = (email) => {
-  const re = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  return re.test(email);
+**src/hooks/useTasks.ts:**
+```typescript
+import {
+  useQuery,
+  useMutation,
+  useQueryClient,
+} from '@tanstack/react-query';
+import { apiClient, type ApiResponse } from '@/lib/api/client';
+import { useToast } from '@/hooks/useToast';
+import { projectKeys } from './useProjects';
+
+export interface Task {
+  id: number;
+  title: string;
+  description: string | null;
+  status: 'pending' | 'in_progress' | 'completed';
+  priority: 'low' | 'medium' | 'high' | 'urgent';
+  dueDate: string | null;
+  projectId: number;
+  assigneeId: number | null;
+  assignee: {
+    id: number;
+    name: string;
+  } | null;
+  createdById: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateTaskInput {
+  title: string;
+  description?: string;
+  priority?: Task['priority'];
+  dueDate?: string;
+  assigneeId?: number;
+}
+
+export interface UpdateTaskInput {
+  title?: string;
+  description?: string;
+  status?: Task['status'];
+  priority?: Task['priority'];
+  dueDate?: string;
+  assigneeId?: number | null;
+}
+
+interface TaskFilters {
+  status?: string;
+  priority?: string;
+  assigneeId?: number;
+}
+
+// クエリキー
+export const taskKeys = {
+  all: ['tasks'] as const,
+  lists: () => [...taskKeys.all, 'list'] as const,
+  list: (projectId: number, filters?: TaskFilters) =>
+    [...taskKeys.lists(), projectId, filters] as const,
+  details: () => [...taskKeys.all, 'detail'] as const,
+  detail: (id: number) => [...taskKeys.details(), id] as const,
 };
 
-export const validatePassword = (password) => {
-  return password.length >= 6;
-};
+// タスク一覧取得
+export function useTasks(
+  organizationSlug: string,
+  projectId: number,
+  filters: TaskFilters = {}
+) {
+  return useQuery({
+    queryKey: taskKeys.list(projectId, filters),
+    queryFn: async () => {
+      const params = new URLSearchParams();
+      if (filters.status) params.append('status', filters.status);
+      if (filters.priority) params.append('priority', filters.priority);
+      if (filters.assigneeId)
+        params.append('assignee_id', String(filters.assigneeId));
 
-export const validateRequired = (value) => {
-  return value && value.trim().length > 0;
-};
+      const response = await apiClient
+        .get(
+          `api/v1/organizations/${organizationSlug}/projects/${projectId}/tasks?${params}`
+        )
+        .json<ApiResponse<Task[]>>();
 
-export const validateMaxLength = (value, max) => {
-  return !value || value.length <= max;
-};
+      return response;
+    },
+    enabled: !!projectId,
+  });
+}
 
-export const validateMinLength = (value, min) => {
-  return value && value.length >= min;
-};
+// タスク作成
+export function useCreateTask(organizationSlug: string, projectId: number) {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
 
-// フォームバリデーションヘルパー
-export const validateForm = (data, rules) => {
-  const errors = {};
+  return useMutation({
+    mutationFn: async (input: CreateTaskInput) => {
+      const response = await apiClient
+        .post(
+          `api/v1/organizations/${organizationSlug}/projects/${projectId}/tasks`,
+          { json: { task: input } }
+        )
+        .json<{ data: Task }>();
 
-  Object.keys(rules).forEach((field) => {
-    const value = data[field];
-    const fieldRules = rules[field];
+      return response.data;
+    },
+    onSuccess: (newTask) => {
+      // タスク一覧を更新
+      queryClient.setQueryData<ApiResponse<Task[]>>(
+        taskKeys.list(projectId),
+        (old) => {
+          if (!old) return { data: [newTask] };
+          return { ...old, data: [newTask, ...old.data] };
+        }
+      );
 
-    if (fieldRules.required && !validateRequired(value)) {
-      errors[field] = fieldRules.requiredMessage || 'この項目は必須です';
-      return;
-    }
+      // プロジェクトのタスク数も更新
+      queryClient.invalidateQueries({
+        queryKey: projectKeys.detail(projectId),
+      });
 
-    if (fieldRules.email && value && !validateEmail(value)) {
-      errors[field] = 'メールアドレスの形式が正しくありません';
-      return;
-    }
+      toast({
+        title: 'タスクを作成しました',
+        variant: 'success',
+      });
+    },
+  });
+}
 
-    if (fieldRules.minLength && value && !validateMinLength(value, fieldRules.minLength)) {
-      errors[field] = `${fieldRules.minLength}文字以上で入力してください`;
-      return;
-    }
+// タスク更新
+export function useUpdateTask(organizationSlug: string, projectId: number) {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
 
-    if (fieldRules.maxLength && value && !validateMaxLength(value, fieldRules.maxLength)) {
-      errors[field] = `${fieldRules.maxLength}文字以内で入力してください`;
-      return;
-    }
+  return useMutation({
+    mutationFn: async ({ id, ...input }: UpdateTaskInput & { id: number }) => {
+      const response = await apiClient
+        .patch(
+          `api/v1/organizations/${organizationSlug}/projects/${projectId}/tasks/${id}`,
+          { json: { task: input } }
+        )
+        .json<{ data: Task }>();
 
-    if (fieldRules.match && value !== data[fieldRules.match]) {
-      errors[field] = fieldRules.matchMessage || '値が一致しません';
-      return;
-    }
+      return response.data;
+    },
+    onMutate: async (variables) => {
+      await queryClient.cancelQueries({
+        queryKey: taskKeys.list(projectId),
+      });
 
-    if (fieldRules.custom && value) {
-      const customError = fieldRules.custom(value, data);
-      if (customError) {
-        errors[field] = customError;
+      const previousTasks = queryClient.getQueryData<ApiResponse<Task[]>>(
+        taskKeys.list(projectId)
+      );
+
+      // 楽観的更新
+      queryClient.setQueryData<ApiResponse<Task[]>>(
+        taskKeys.list(projectId),
+        (old) => {
+          if (!old) return old;
+          return {
+            ...old,
+            data: old.data.map((task) =>
+              task.id === variables.id ? { ...task, ...variables } : task
+            ),
+          };
+        }
+      );
+
+      return { previousTasks };
+    },
+    onError: (err, variables, context) => {
+      if (context?.previousTasks) {
+        queryClient.setQueryData(
+          taskKeys.list(projectId),
+          context.previousTasks
+        );
       }
-    }
+
+      toast({
+        title: '更新に失敗しました',
+        variant: 'error',
+      });
+    },
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: taskKeys.list(projectId) });
+    },
+  });
+}
+
+// ステータス変更（ドラッグ＆ドロップ用）
+export function useChangeTaskStatus(
+  organizationSlug: string,
+  projectId: number
+) {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async ({
+      id,
+      status,
+    }: {
+      id: number;
+      status: Task['status'];
+    }) => {
+      const response = await apiClient
+        .patch(
+          `api/v1/organizations/${organizationSlug}/projects/${projectId}/tasks/${id}/change_status`,
+          { json: { status } }
+        )
+        .json<{ data: Task }>();
+
+      return response.data;
+    },
+    onMutate: async ({ id, status }) => {
+      await queryClient.cancelQueries({
+        queryKey: taskKeys.list(projectId),
+      });
+
+      const previousTasks = queryClient.getQueryData<ApiResponse<Task[]>>(
+        taskKeys.list(projectId)
+      );
+
+      queryClient.setQueryData<ApiResponse<Task[]>>(
+        taskKeys.list(projectId),
+        (old) => {
+          if (!old) return old;
+          return {
+            ...old,
+            data: old.data.map((task) =>
+              task.id === id ? { ...task, status } : task
+            ),
+          };
+        }
+      );
+
+      return { previousTasks };
+    },
+    onError: (err, variables, context) => {
+      if (context?.previousTasks) {
+        queryClient.setQueryData(
+          taskKeys.list(projectId),
+          context.previousTasks
+        );
+      }
+    },
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: taskKeys.list(projectId) });
+      queryClient.invalidateQueries({
+        queryKey: projectKeys.detail(projectId),
+      });
+    },
+  });
+}
+
+// タスク削除
+export function useDeleteTask(organizationSlug: string, projectId: number) {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+
+  return useMutation({
+    mutationFn: async (id: number) => {
+      await apiClient.delete(
+        `api/v1/organizations/${organizationSlug}/projects/${projectId}/tasks/${id}`
+      );
+    },
+    onMutate: async (id) => {
+      await queryClient.cancelQueries({
+        queryKey: taskKeys.list(projectId),
+      });
+
+      const previousTasks = queryClient.getQueryData<ApiResponse<Task[]>>(
+        taskKeys.list(projectId)
+      );
+
+      queryClient.setQueryData<ApiResponse<Task[]>>(
+        taskKeys.list(projectId),
+        (old) => {
+          if (!old) return old;
+          return {
+            ...old,
+            data: old.data.filter((task) => task.id !== id),
+          };
+        }
+      );
+
+      return { previousTasks };
+    },
+    onError: (err, id, context) => {
+      if (context?.previousTasks) {
+        queryClient.setQueryData(
+          taskKeys.list(projectId),
+          context.previousTasks
+        );
+      }
+
+      toast({
+        title: '削除に失敗しました',
+        variant: 'error',
+      });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: projectKeys.detail(projectId),
+      });
+
+      toast({
+        title: 'タスクを削除しました',
+        variant: 'success',
+      });
+    },
+  });
+}
+```
+
+---
+
+## Step 3: プロジェクト作成フォーム
+
+**src/components/projects/ProjectForm.tsx:**
+```typescript
+import { useForm } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { z } from 'zod';
+import { useCreateProject, useUpdateProject } from '@/hooks/useProjects';
+import { Button } from '@/components/ui/Button';
+import { Input } from '@/components/ui/Input';
+import { Textarea } from '@/components/ui/Textarea';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/Dialog';
+
+const projectSchema = z.object({
+  name: z
+    .string()
+    .min(1, '名前を入力してください')
+    .max(100, '100文字以内で入力してください'),
+  description: z.string().max(1000, '1000文字以内で入力してください').optional(),
+});
+
+type ProjectFormData = z.infer<typeof projectSchema>;
+
+interface ProjectFormProps {
+  organizationSlug: string;
+  project?: {
+    id: number;
+    name: string;
+    description: string | null;
+  };
+  isOpen: boolean;
+  onClose: () => void;
+}
+
+export function ProjectForm({
+  organizationSlug,
+  project,
+  isOpen,
+  onClose,
+}: ProjectFormProps) {
+  const isEditing = !!project;
+
+  const createMutation = useCreateProject(organizationSlug);
+  const updateMutation = useUpdateProject(organizationSlug);
+
+  const {
+    register,
+    handleSubmit,
+    reset,
+    formState: { errors, isSubmitting },
+  } = useForm<ProjectFormData>({
+    resolver: zodResolver(projectSchema),
+    defaultValues: {
+      name: project?.name ?? '',
+      description: project?.description ?? '',
+    },
   });
 
-  return errors;
-};
-```
-
-ディレクトリを作成：
-
-```bash
-mkdir src/utils
-```
-
----
-
-## Step 4: 共通入力コンポーネントの作成
-
-**src/components/FormInput.jsx** (新規作成)
-```jsx
-function FormInput({
-  label,
-  type = 'text',
-  name,
-  value,
-  onChange,
-  error,
-  required = false,
-  disabled = false,
-  placeholder,
-  maxLength,
-  ...props
-}) {
-  return (
-    <div className="mb-4">
-      {label && (
-        <label htmlFor={name} className="form-label">
-          {label}
-          {required && <span className="text-red-500 ml-1">*</span>}
-        </label>
-      )}
-      <input
-        type={type}
-        id={name}
-        name={name}
-        value={value}
-        onChange={onChange}
-        disabled={disabled}
-        placeholder={placeholder}
-        maxLength={maxLength}
-        className={`form-input ${error ? 'border-red-500 focus:ring-red-500' : ''} ${
-          disabled ? 'bg-gray-100 cursor-not-allowed' : ''
-        }`}
-        {...props}
-      />
-      {error && (
-        <p className="mt-1 text-sm text-red-500">{error}</p>
-      )}
-      {maxLength && (
-        <p className="mt-1 text-xs text-gray-400 text-right">
-          {value?.length || 0} / {maxLength}
-        </p>
-      )}
-    </div>
-  );
-}
-
-export default FormInput;
-```
-
----
-
-## Step 5: トースト通知システムの作成
-
-**src/contexts/ToastContext.jsx** (新規作成)
-```jsx
-import { createContext, useContext, useState, useCallback } from 'react';
-
-const ToastContext = createContext(null);
-
-export function ToastProvider({ children }) {
-  const [toasts, setToasts] = useState([]);
-
-  const addToast = useCallback((message, type = 'info', duration = 3000) => {
-    const id = Date.now();
-    setToasts((prev) => [...prev, { id, message, type }]);
-
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((toast) => toast.id !== id));
-    }, duration);
-  }, []);
-
-  const success = useCallback((message) => addToast(message, 'success'), [addToast]);
-  const error = useCallback((message) => addToast(message, 'error'), [addToast]);
-  const info = useCallback((message) => addToast(message, 'info'), [addToast]);
-  const warning = useCallback((message) => addToast(message, 'warning'), [addToast]);
-
-  const removeToast = useCallback((id) => {
-    setToasts((prev) => prev.filter((toast) => toast.id !== id));
-  }, []);
-
-  return (
-    <ToastContext.Provider value={{ success, error, info, warning }}>
-      {children}
-      <ToastContainer toasts={toasts} onRemove={removeToast} />
-    </ToastContext.Provider>
-  );
-}
-
-function ToastContainer({ toasts, onRemove }) {
-  if (toasts.length === 0) return null;
-
-  return (
-    <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2">
-      {toasts.map((toast) => (
-        <Toast key={toast.id} toast={toast} onRemove={onRemove} />
-      ))}
-    </div>
-  );
-}
-
-function Toast({ toast, onRemove }) {
-  const bgColors = {
-    success: 'bg-green-500',
-    error: 'bg-red-500',
-    info: 'bg-blue-500',
-    warning: 'bg-yellow-500',
-  };
-
-  return (
-    <div
-      className={`${bgColors[toast.type]} text-white px-4 py-3 rounded-lg shadow-lg flex items-center gap-3 min-w-[300px] animate-slide-in`}
-    >
-      <span className="flex-1">{toast.message}</span>
-      <button
-        onClick={() => onRemove(toast.id)}
-        className="text-white/80 hover:text-white"
-      >
-        &times;
-      </button>
-    </div>
-  );
-}
-
-export function useToast() {
-  const context = useContext(ToastContext);
-  if (!context) {
-    throw new Error('useToast must be used within a ToastProvider');
-  }
-  return context;
-}
-```
-
-**src/index.css** にアニメーションを追加：
-
-```css
-@keyframes slide-in {
-  from {
-    transform: translateX(100%);
-    opacity: 0;
-  }
-  to {
-    transform: translateX(0);
-    opacity: 1;
-  }
-}
-
-.animate-slide-in {
-  animation: slide-in 0.3s ease-out;
-}
-```
-
----
-
-## Step 6: ローディングコンポーネントの作成
-
-**src/components/Loading.jsx** (新規作成)
-```jsx
-function Loading({ size = 'md', text = '読み込み中...' }) {
-  const sizes = {
-    sm: 'h-4 w-4',
-    md: 'h-8 w-8',
-    lg: 'h-12 w-12',
-  };
-
-  return (
-    <div className="flex flex-col items-center justify-center py-8">
-      <div
-        className={`${sizes[size]} border-4 border-gray-200 border-t-primary-500 rounded-full animate-spin`}
-      />
-      {text && <p className="mt-3 text-gray-600">{text}</p>}
-    </div>
-  );
-}
-
-export default Loading;
-```
-
-**src/components/LoadingOverlay.jsx** (新規作成)
-```jsx
-function LoadingOverlay({ text = '処理中...' }) {
-  return (
-    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-      <div className="bg-white rounded-lg p-6 flex flex-col items-center">
-        <div className="h-10 w-10 border-4 border-gray-200 border-t-primary-500 rounded-full animate-spin" />
-        <p className="mt-3 text-gray-700">{text}</p>
-      </div>
-    </div>
-  );
-}
-
-export default LoadingOverlay;
-```
-
----
-
-## Step 7: エラーメッセージコンポーネントの作成
-
-**src/components/ErrorMessage.jsx** (新規作成)
-```jsx
-function ErrorMessage({ errors, className = '' }) {
-  if (!errors || (Array.isArray(errors) && errors.length === 0)) {
-    return null;
-  }
-
-  const errorList = Array.isArray(errors) ? errors : [errors];
-
-  return (
-    <div className={`bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded mb-4 ${className}`}>
-      {errorList.length === 1 ? (
-        <p>{errorList[0]}</p>
-      ) : (
-        <ul className="list-disc list-inside">
-          {errorList.map((error, index) => (
-            <li key={index}>{error}</li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
-export default ErrorMessage;
-```
-
----
-
-## Step 8: ログインフォームの改善
-
-**src/pages/Login.jsx** を更新：
-
-```jsx
-import { useState } from 'react';
-import { Link, useNavigate, useLocation } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
-import { useToast } from '../contexts/ToastContext';
-import { login } from '../services/authService';
-import { validateForm } from '../utils/validation';
-import FormInput from '../components/FormInput';
-import ErrorMessage from '../components/ErrorMessage';
-
-function Login() {
-  const [formData, setFormData] = useState({ email: '', password: '' });
-  const [errors, setErrors] = useState({});
-  const [serverError, setServerError] = useState('');
-  const [loading, setLoading] = useState(false);
-
-  const { login: loginUser } = useAuth();
-  const navigate = useNavigate();
-  const location = useLocation();
-  const toast = useToast();
-
-  const validationRules = {
-    email: { required: true, email: true },
-    password: { required: true },
-  };
-
-  const handleChange = (e) => {
-    const { name, value } = e.target;
-    setFormData((prev) => ({ ...prev, [name]: value }));
-
-    // リアルタイムバリデーション
-    if (errors[name]) {
-      const newErrors = validateForm({ ...formData, [name]: value }, validationRules);
-      setErrors((prev) => ({ ...prev, [name]: newErrors[name] }));
-    }
-  };
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    setServerError('');
-
-    // バリデーション
-    const validationErrors = validateForm(formData, validationRules);
-    if (Object.keys(validationErrors).length > 0) {
-      setErrors(validationErrors);
-      return;
-    }
-
-    setLoading(true);
-
+  const onSubmit = async (data: ProjectFormData) => {
     try {
-      const data = await login(formData);
-      loginUser(data.user, data.token);
-      toast.success('ログインしました');
-
-      // リダイレクト先の決定
-      const from = location.state?.from?.pathname || '/projects';
-      navigate(from, { replace: true });
-    } catch (err) {
-      setServerError(err.response?.data?.error || 'ログインに失敗しました');
-    } finally {
-      setLoading(false);
+      if (isEditing) {
+        await updateMutation.mutateAsync({ id: project.id, ...data });
+      } else {
+        await createMutation.mutateAsync(data);
+      }
+      reset();
+      onClose();
+    } catch {
+      // エラーは useMutation で処理
     }
   };
 
+  const handleClose = () => {
+    reset();
+    onClose();
+  };
+
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gray-100 py-12 px-4">
-      <div className="card w-full max-w-md">
-        <h1 className="text-2xl font-bold text-center text-primary-500 mb-6">
-          ログイン
-        </h1>
+    <Dialog open={isOpen} onOpenChange={handleClose}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>
+            {isEditing ? 'プロジェクトを編集' : '新規プロジェクト'}
+          </DialogTitle>
+        </DialogHeader>
 
-        <ErrorMessage errors={serverError} />
-
-        <form onSubmit={handleSubmit}>
-          <FormInput
-            label="メールアドレス"
-            type="email"
-            name="email"
-            value={formData.email}
-            onChange={handleChange}
-            error={errors.email}
-            required
-            disabled={loading}
-            placeholder="example@email.com"
+        <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+          <Input
+            label="プロジェクト名"
+            {...register('name')}
+            error={errors.name?.message}
+            disabled={isSubmitting}
           />
 
-          <FormInput
-            label="パスワード"
-            type="password"
-            name="password"
-            value={formData.password}
-            onChange={handleChange}
-            error={errors.password}
-            required
-            disabled={loading}
+          <Textarea
+            label="説明"
+            {...register('description')}
+            error={errors.description?.message}
+            disabled={isSubmitting}
+            rows={4}
           />
 
-          <button
-            type="submit"
-            className="btn btn-primary w-full mt-4"
-            disabled={loading}
-          >
-            {loading ? '処理中...' : 'ログイン'}
-          </button>
+          <div className="flex justify-end gap-3">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={handleClose}
+              disabled={isSubmitting}
+            >
+              キャンセル
+            </Button>
+            <Button type="submit" isLoading={isSubmitting}>
+              {isEditing ? '更新' : '作成'}
+            </Button>
+          </div>
         </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+```
 
-        <p className="text-center mt-6 text-gray-600">
-          アカウントをお持ちでない方は{' '}
-          <Link to="/signup" className="text-primary-500 font-medium hover:underline">
-            新規登録
-          </Link>
-        </p>
+---
+
+## Step 4: プロジェクト一覧ページ
+
+**src/pages/projects/ProjectsPage.tsx:**
+```typescript
+import { useState, useMemo } from 'react';
+import { Link } from 'react-router-dom';
+import { useDebounce } from '@/hooks/useDebounce';
+import { useProjects, useDeleteProject } from '@/hooks/useProjects';
+import { useOrganization } from '@/hooks/useOrganization';
+import { ProjectForm } from '@/components/projects/ProjectForm';
+import { Can } from '@/components/auth/Can';
+import { Button } from '@/components/ui/Button';
+import { Input } from '@/components/ui/Input';
+import { Select } from '@/components/ui/Select';
+import { Card } from '@/components/ui/Card';
+import { Badge } from '@/components/ui/Badge';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
+import { EmptyState } from '@/components/ui/EmptyState';
+import { FolderIcon, PlusIcon, SearchIcon } from 'lucide-react';
+
+export function ProjectsPage() {
+  const { organization } = useOrganization();
+  const [search, setSearch] = useState('');
+  const [status, setStatus] = useState<string>('');
+  const [isFormOpen, setIsFormOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<number | null>(null);
+
+  const debouncedSearch = useDebounce(search, 300);
+
+  const filters = useMemo(
+    () => ({
+      q: debouncedSearch || undefined,
+      status: status || undefined,
+    }),
+    [debouncedSearch, status]
+  );
+
+  const { data, isLoading } = useProjects(organization?.slug ?? '', filters);
+  const deleteMutation = useDeleteProject(organization?.slug ?? '');
+
+  const handleDelete = async () => {
+    if (deleteTarget) {
+      await deleteMutation.mutateAsync(deleteTarget);
+      setDeleteTarget(null);
+    }
+  };
+
+  if (isLoading) {
+    return (
+      <div className="flex justify-center py-12">
+        <LoadingSpinner size="lg" />
       </div>
+    );
+  }
+
+  const projects = data?.data ?? [];
+
+  return (
+    <div className="container mx-auto py-8">
+      {/* ヘッダー */}
+      <div className="flex justify-between items-center mb-8">
+        <div>
+          <h1 className="text-3xl font-bold text-gray-900">プロジェクト</h1>
+          <p className="text-gray-500 mt-1">
+            {projects.length}件のプロジェクト
+          </p>
+        </div>
+
+        <Can perform="create" on="project">
+          <Button onClick={() => setIsFormOpen(true)}>
+            <PlusIcon className="w-4 h-4 mr-2" />
+            新規作成
+          </Button>
+        </Can>
+      </div>
+
+      {/* フィルター */}
+      <div className="flex gap-4 mb-6">
+        <div className="flex-1 relative">
+          <SearchIcon className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+          <Input
+            placeholder="プロジェクトを検索..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="pl-10"
+          />
+        </div>
+
+        <Select
+          value={status}
+          onChange={(e) => setStatus(e.target.value)}
+          className="w-40"
+        >
+          <option value="">すべて</option>
+          <option value="active">アクティブ</option>
+          <option value="archived">アーカイブ済み</option>
+        </Select>
+      </div>
+
+      {/* プロジェクト一覧 */}
+      {projects.length === 0 ? (
+        <EmptyState
+          icon={FolderIcon}
+          title="プロジェクトがありません"
+          description="新しいプロジェクトを作成して始めましょう"
+          action={
+            <Can perform="create" on="project">
+              <Button onClick={() => setIsFormOpen(true)}>
+                <PlusIcon className="w-4 h-4 mr-2" />
+                プロジェクトを作成
+              </Button>
+            </Can>
+          }
+        />
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {projects.map((project) => (
+            <Card key={project.id} className="hover:shadow-lg transition-shadow">
+              <Link to={`/projects/${project.id}`} className="block p-6">
+                <div className="flex justify-between items-start mb-4">
+                  <h3 className="text-lg font-semibold text-gray-900 truncate">
+                    {project.name}
+                  </h3>
+                  <Badge
+                    variant={
+                      project.status === 'active' ? 'success' : 'secondary'
+                    }
+                  >
+                    {project.status === 'active' ? 'アクティブ' : 'アーカイブ'}
+                  </Badge>
+                </div>
+
+                <p className="text-gray-600 text-sm line-clamp-2 mb-4">
+                  {project.description || '説明なし'}
+                </p>
+
+                <div className="flex justify-between items-center text-sm text-gray-500">
+                  <div className="flex gap-4">
+                    <span>タスク: {project.tasksCount}</span>
+                    <span>完了: {project.completedTasksCount}</span>
+                  </div>
+                  <span>{project.owner.name}</span>
+                </div>
+              </Link>
+
+              <Can perform="delete" on="project">
+                <div className="border-t px-6 py-3">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="text-red-600 hover:text-red-700"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      setDeleteTarget(project.id);
+                    }}
+                  >
+                    削除
+                  </Button>
+                </div>
+              </Can>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {/* プロジェクト作成ダイアログ */}
+      <ProjectForm
+        organizationSlug={organization?.slug ?? ''}
+        isOpen={isFormOpen}
+        onClose={() => setIsFormOpen(false)}
+      />
+
+      {/* 削除確認ダイアログ */}
+      <ConfirmDialog
+        isOpen={deleteTarget !== null}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={handleDelete}
+        title="プロジェクトを削除"
+        description="このプロジェクトを削除しますか？この操作は取り消せません。"
+        confirmLabel="削除"
+        variant="danger"
+        isLoading={deleteMutation.isPending}
+      />
     </div>
   );
 }
-
-export default Login;
 ```
 
 ---
 
-## Step 9: Appの更新（ToastProvider追加）
+## Step 5: タスクボード（カンバン）
 
-**src/App.jsx** を更新：
+**src/components/tasks/TaskBoard.tsx:**
+```typescript
+import { useMemo } from 'react';
+import {
+  DndContext,
+  DragEndEvent,
+  DragOverlay,
+  DragStartEvent,
+  closestCenter,
+} from '@dnd-kit/core';
+import { useTasks, useChangeTaskStatus, type Task } from '@/hooks/useTasks';
+import { TaskColumn } from './TaskColumn';
+import { TaskCard } from './TaskCard';
+import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
 
-```jsx
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
-import { AuthProvider } from './contexts/AuthContext';
-import { ToastProvider } from './contexts/ToastContext';
-import Header from './components/Header';
-import Home from './pages/Home';
-import Login from './pages/Login';
-import Signup from './pages/Signup';
-import Projects from './pages/Projects';
-import ProjectForm from './pages/ProjectForm';
-import ProjectDetail from './pages/ProjectDetail';
-import ProtectedRoute from './components/ProtectedRoute';
-
-function App() {
-  return (
-    <BrowserRouter>
-      <AuthProvider>
-        <ToastProvider>
-          <div className="min-h-screen flex flex-col bg-gray-100">
-            <Header
-              title="TaskFlow"
-              subtitle="シンプルなタスク管理アプリ"
-            />
-            <main className="flex-1">
-              <Routes>
-                <Route path="/" element={<Home />} />
-                <Route path="/login" element={<Login />} />
-                <Route path="/signup" element={<Signup />} />
-                <Route
-                  path="/projects"
-                  element={
-                    <ProtectedRoute>
-                      <Projects />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/projects/new"
-                  element={
-                    <ProtectedRoute>
-                      <ProjectForm />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/projects/:id"
-                  element={
-                    <ProtectedRoute>
-                      <ProjectDetail />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/projects/:id/edit"
-                  element={
-                    <ProtectedRoute>
-                      <ProjectForm />
-                    </ProtectedRoute>
-                  }
-                />
-              </Routes>
-            </main>
-            <footer className="bg-gray-200 py-4 text-center text-gray-600">
-              <p>&copy; 2024 TaskFlow</p>
-            </footer>
-          </div>
-        </ToastProvider>
-      </AuthProvider>
-    </BrowserRouter>
-  );
+interface TaskBoardProps {
+  organizationSlug: string;
+  projectId: number;
 }
 
-export default App;
+const COLUMNS: { id: Task['status']; title: string }[] = [
+  { id: 'pending', title: '未着手' },
+  { id: 'in_progress', title: '進行中' },
+  { id: 'completed', title: '完了' },
+];
+
+export function TaskBoard({ organizationSlug, projectId }: TaskBoardProps) {
+  const { data, isLoading } = useTasks(organizationSlug, projectId);
+  const changeStatusMutation = useChangeTaskStatus(organizationSlug, projectId);
+
+  const [activeTask, setActiveTask] = useState<Task | null>(null);
+
+  const tasksByStatus = useMemo(() => {
+    const tasks = data?.data ?? [];
+    return COLUMNS.reduce(
+      (acc, column) => {
+        acc[column.id] = tasks.filter((task) => task.status === column.id);
+        return acc;
+      },
+      {} as Record<Task['status'], Task[]>
+    );
+  }, [data]);
+
+  const handleDragStart = (event: DragStartEvent) => {
+    const { active } = event;
+    const task = data?.data.find((t) => t.id === active.id);
+    if (task) {
+      setActiveTask(task);
+    }
+  };
+
+  const handleDragEnd = (event: DragEndEvent) => {
+    const { active, over } = event;
+    setActiveTask(null);
+
+    if (!over) return;
+
+    const taskId = active.id as number;
+    const newStatus = over.id as Task['status'];
+
+    const task = data?.data.find((t) => t.id === taskId);
+    if (task && task.status !== newStatus) {
+      changeStatusMutation.mutate({ id: taskId, status: newStatus });
+    }
+  };
+
+  if (isLoading) {
+    return (
+      <div className="flex justify-center py-12">
+        <LoadingSpinner size="lg" />
+      </div>
+    );
+  }
+
+  return (
+    <DndContext
+      collisionDetection={closestCenter}
+      onDragStart={handleDragStart}
+      onDragEnd={handleDragEnd}
+    >
+      <div className="flex gap-6 overflow-x-auto pb-4">
+        {COLUMNS.map((column) => (
+          <TaskColumn
+            key={column.id}
+            id={column.id}
+            title={column.title}
+            tasks={tasksByStatus[column.id]}
+            organizationSlug={organizationSlug}
+            projectId={projectId}
+          />
+        ))}
+      </div>
+
+      <DragOverlay>
+        {activeTask && <TaskCard task={activeTask} isDragging />}
+      </DragOverlay>
+    </DndContext>
+  );
+}
 ```
 
 ---
 
-## Step 10: Rails側のバリデーションエラーメッセージ日本語化
+## Step 6: バックエンド - タスクモデル
 
-**config/locales/ja.yml** (新規作成)
-```yaml
-ja:
-  activerecord:
-    errors:
-      messages:
-        blank: "を入力してください"
-        taken: "はすでに使用されています"
-        too_short: "は%{count}文字以上で入力してください"
-        too_long: "は%{count}文字以内で入力してください"
-        invalid: "は不正な値です"
-    attributes:
-      user:
-        email: "メールアドレス"
-        password: "パスワード"
-        name: "名前"
-      project:
-        name: "プロジェクト名"
-        description: "説明"
-      task:
-        title: "タイトル"
-        description: "説明"
-        status: "ステータス"
-        due_date: "締切日"
-```
-
-**config/application.rb** に追加：
-
+**app/models/task.rb:**
 ```ruby
-config.i18n.default_locale = :ja
-```
+# frozen_string_literal: true
 
----
+class Task < ApplicationRecord
+  belongs_to :project
+  belongs_to :assignee, class_name: "User", optional: true
+  belongs_to :created_by, class_name: "User"
 
-## Step 11: 動作確認
+  enum :status, {
+    pending: 0,
+    in_progress: 1,
+    completed: 2
+  }, prefix: true
 
-1. ログインフォームでバリデーションを確認
-2. 不正な入力でリアルタイムにエラー表示されることを確認
-3. ログイン成功時にトースト通知が表示されることを確認
-4. ローディング状態が適切に表示されることを確認
+  enum :priority, {
+    low: 0,
+    medium: 1,
+    high: 2,
+    urgent: 3
+  }, prefix: true
 
----
+  validates :title, presence: true, length: { maximum: 200 }
+  validates :description, length: { maximum: 2000 }
 
-## Step 12: Gitにコミット
+  scope :ordered, -> { order(priority: :desc, due_date: :asc, created_at: :desc) }
+  scope :overdue, -> { where("due_date < ?", Date.current).where.not(status: :completed) }
+  scope :due_soon, ->(days = 3) {
+    where(due_date: Date.current..(Date.current + days.days))
+      .where.not(status: :completed)
+  }
 
-```bash
-# Rails側
-cd ~/taskflow/taskflow-api
-git add .
-git commit -m "Add Japanese validation messages"
+  def overdue?
+    due_date.present? && due_date < Date.current && !status_completed?
+  end
 
-# React側
-cd ~/taskflow/taskflow-frontend
-git add .
-git commit -m "Add TailwindCSS, validation, and toast notifications"
+  def complete!
+    update!(status: :completed, completed_at: Time.current)
+  end
+end
 ```
 
 ---
 
 ## まとめ
 
-このレッスンでは以下を学びました：
+このレッスンでは以下を実装しました：
 
-- TailwindCSSの導入と設定
-- フロントエンドバリデーションの実装
-- 再利用可能なフォームコンポーネントの作成
-- トースト通知システムの実装
-- ローディング状態の改善
-- Railsのエラーメッセージ日本語化
-
-次のレッスンでは、カスタムフックを使った状態管理の改善を学びます。
+- **TanStack Query フック**: プロジェクト・タスクのCRUD
+- **楽観的更新**: 高速なUI応答
+- **カンバンボード**: ドラッグ＆ドロップでのステータス変更
+- **フォームバリデーション**: Zod + React Hook Form
+- **無限スクロール**: 大量データの効率的な表示
 
 ---
 
 ## チャレンジ課題
 
-1. パスワード強度インジケーターを追加してみましょう
+1. **タスクフィルター**: 担当者、優先度、期限でのフィルタリング機能を追加してください
 
-2. フォームの入力内容をlocalStorageに保存して、ページリロード後も復元できるようにしてみましょう
+2. **一括操作**: 複数タスクの一括ステータス変更機能を実装してください
 
-3. ダークモードを実装してみましょう
+3. **リアルタイム更新**: WebSocket を使用したリアルタイムタスク更新を実装してください
 
 ---
 
 ## 次のレッスン
 
-[Lesson 10: 状態管理の改善](./lesson-10.md)
+[Lesson 10: バリデーションとエラーハンドリング](./lesson-10.md)

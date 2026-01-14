@@ -1,151 +1,637 @@
-# Lesson 7: プロジェクト機能（CRUD基礎）
+# Lesson 7: 認可システム（RBAC/ABAC）
 
 ## このレッスンで学ぶこと
 
-- Projectモデルの作成
-- RESTful APIエンドポイントの実装
-- Reactでのプロジェクト一覧表示
-- 作成・編集・削除フォームの実装
-- CRUD操作の全体像
+- ロールベースアクセス制御（RBAC）の設計
+- 属性ベースアクセス制御（ABAC）の概念
+- Pundit による認可ポリシーの実装
+- 階層的権限モデル
+- リソースオーナーシップの管理
+
+## なぜ認可が重要なのか
+
+認証（Authentication）は「誰か」を確認し、認可（Authorization）は「何ができるか」を決定します：
+
+- **データ保護**: 権限のないアクセスを防止
+- **コンプライアンス**: 監査要件への対応
+- **マルチテナント**: 組織間のデータ分離
 
 ## 前提条件
 
-- Lesson 6が完了していること
-- 認証機能が正常に動作していること
+- Lesson 6 が完了していること
 
 ---
 
-## Step 1: CRUDとは
+## Step 1: RBAC の設計
 
-**CRUD**はデータ操作の基本的な4つの機能を表します：
+### ロール階層
 
-| 操作 | HTTP Method | 説明 |
-|------|-------------|------|
-| **C**reate | POST | 新規作成 |
-| **R**ead | GET | 取得（一覧・詳細） |
-| **U**pdate | PATCH/PUT | 更新 |
-| **D**elete | DELETE | 削除 |
-
-これらの操作をプロジェクト機能で実装していきます。
-
----
-
-## Step 2: Projectモデルの作成（Rails側）
-
-```bash
-cd ~/taskflow/taskflow-api
-rails generate model Project name:string description:text user:references
+```
+Owner (オーナー)
+  └── Admin (管理者)
+        └── Member (メンバー)
+              └── Viewer (閲覧者)
 ```
 
-マイグレーションファイルを確認：
+### パーミッションマトリックス
 
-**db/migrate/xxxx_create_projects.rb**
+| リソース | Owner | Admin | Member | Viewer |
+|----------|-------|-------|--------|--------|
+| プロジェクト作成 | ✓ | ✓ | ✓ | - |
+| プロジェクト編集 | ✓ | ✓ | 自分のみ | - |
+| プロジェクト削除 | ✓ | ✓ | 自分のみ | - |
+| メンバー招待 | ✓ | ✓ | - | - |
+| タスク作成 | ✓ | ✓ | ✓ | - |
+| タスク編集 | ✓ | ✓ | ✓ | - |
+| 閲覧 | ✓ | ✓ | ✓ | ✓ |
+
+---
+
+## Step 2: Pundit のセットアップ
+
+**Gemfile:**
 ```ruby
-class CreateProjects < ActiveRecord::Migration[7.1]
+gem "pundit"
+```
+
+```bash
+bundle install
+rails g pundit:install
+```
+
+---
+
+## Step 3: ロールモデルの実装
+
+**db/migrate/XXXXXXXX_add_role_to_users.rb:**
+```ruby
+# frozen_string_literal: true
+
+class AddRoleToUsers < ActiveRecord::Migration[7.2]
+  def change
+    add_column :users, :role, :integer, default: 0, null: false
+    add_index :users, :role
+  end
+end
+```
+
+**app/models/user.rb に追加:**
+```ruby
+# frozen_string_literal: true
+
+class User < ApplicationRecord
+  # ロール定義
+  enum :role, {
+    viewer: 0,
+    member: 1,
+    admin: 2,
+    owner: 3
+  }, prefix: true
+
+  # ロール階層のチェック
+  def at_least?(required_role)
+    self.class.roles[role] >= self.class.roles[required_role.to_s]
+  end
+
+  def can_manage_users?
+    role_admin? || role_owner?
+  end
+
+  def can_manage_organization?
+    role_owner?
+  end
+end
+```
+
+---
+
+## Step 4: 組織モデルの追加
+
+マルチテナントをサポートするための組織モデル：
+
+**db/migrate/XXXXXXXX_create_organizations.rb:**
+```ruby
+# frozen_string_literal: true
+
+class CreateOrganizations < ActiveRecord::Migration[7.2]
+  def change
+    create_table :organizations do |t|
+      t.string :name, null: false
+      t.string :slug, null: false
+      t.jsonb :settings, default: {}
+      t.timestamps
+    end
+
+    add_index :organizations, :slug, unique: true
+  end
+end
+```
+
+**db/migrate/XXXXXXXX_create_memberships.rb:**
+```ruby
+# frozen_string_literal: true
+
+class CreateMemberships < ActiveRecord::Migration[7.2]
+  def change
+    create_table :memberships do |t|
+      t.references :user, null: false, foreign_key: true
+      t.references :organization, null: false, foreign_key: true
+      t.integer :role, default: 0, null: false
+      t.datetime :invited_at
+      t.datetime :accepted_at
+      t.timestamps
+    end
+
+    add_index :memberships, [:user_id, :organization_id], unique: true
+    add_index :memberships, :role
+  end
+end
+```
+
+**app/models/organization.rb:**
+```ruby
+# frozen_string_literal: true
+
+class Organization < ApplicationRecord
+  has_many :memberships, dependent: :destroy
+  has_many :users, through: :memberships
+  has_many :projects, dependent: :destroy
+
+  validates :name, presence: true, length: { maximum: 100 }
+  validates :slug, presence: true, uniqueness: true,
+                   format: { with: /\A[a-z0-9-]+\z/ }
+
+  before_validation :generate_slug, on: :create
+
+  private
+
+  def generate_slug
+    self.slug ||= name.parameterize if name.present?
+  end
+end
+```
+
+**app/models/membership.rb:**
+```ruby
+# frozen_string_literal: true
+
+class Membership < ApplicationRecord
+  belongs_to :user
+  belongs_to :organization
+
+  enum :role, {
+    viewer: 0,
+    member: 1,
+    admin: 2,
+    owner: 3
+  }, prefix: true
+
+  validates :user_id, uniqueness: { scope: :organization_id }
+
+  scope :accepted, -> { where.not(accepted_at: nil) }
+  scope :pending, -> { where(accepted_at: nil) }
+
+  def accepted?
+    accepted_at.present?
+  end
+
+  def accept!
+    update!(accepted_at: Time.current)
+  end
+end
+```
+
+---
+
+## Step 5: プロジェクトモデルの更新
+
+**db/migrate/XXXXXXXX_create_projects.rb:**
+```ruby
+# frozen_string_literal: true
+
+class CreateProjects < ActiveRecord::Migration[7.2]
   def change
     create_table :projects do |t|
       t.string :name, null: false
       t.text :description
-      t.references :user, null: false, foreign_key: true
-
+      t.integer :status, default: 0, null: false
+      t.references :organization, null: false, foreign_key: true
+      t.references :owner, null: false, foreign_key: { to_table: :users }
       t.timestamps
+    end
+
+    add_index :projects, [:organization_id, :status]
+  end
+end
+```
+
+**app/models/project.rb:**
+```ruby
+# frozen_string_literal: true
+
+class Project < ApplicationRecord
+  belongs_to :organization
+  belongs_to :owner, class_name: "User"
+  has_many :tasks, dependent: :destroy
+  has_many :project_members, dependent: :destroy
+  has_many :members, through: :project_members, source: :user
+
+  enum :status, {
+    active: 0,
+    archived: 1,
+    deleted: 2
+  }, prefix: true
+
+  validates :name, presence: true, length: { maximum: 100 }
+
+  scope :visible, -> { where.not(status: :deleted) }
+
+  def owned_by?(user)
+    owner_id == user.id
+  end
+end
+```
+
+---
+
+## Step 6: 基本ポリシーの実装
+
+**app/policies/application_policy.rb:**
+```ruby
+# frozen_string_literal: true
+
+class ApplicationPolicy
+  attr_reader :user, :record
+
+  def initialize(user, record)
+    @user = user
+    @record = record
+  end
+
+  def index?
+    false
+  end
+
+  def show?
+    false
+  end
+
+  def create?
+    false
+  end
+
+  def new?
+    create?
+  end
+
+  def update?
+    false
+  end
+
+  def edit?
+    update?
+  end
+
+  def destroy?
+    false
+  end
+
+  class Scope
+    attr_reader :user, :scope
+
+    def initialize(user, scope)
+      @user = user
+      @scope = scope
+    end
+
+    def resolve
+      raise NoMethodError, "You must define #resolve in #{self.class}"
+    end
+  end
+
+  private
+
+  def membership
+    @membership ||= user.memberships.find_by(organization: record_organization)
+  end
+
+  def record_organization
+    case record
+    when Organization
+      record
+    when Project, Task
+      record.organization
+    else
+      nil
+    end
+  end
+
+  def organization_role?(required_role)
+    return false unless membership
+
+    Membership.roles[membership.role] >= Membership.roles[required_role.to_s]
+  end
+
+  def organization_owner?
+    organization_role?(:owner)
+  end
+
+  def organization_admin?
+    organization_role?(:admin)
+  end
+
+  def organization_member?
+    organization_role?(:member)
+  end
+
+  def organization_viewer?
+    organization_role?(:viewer)
+  end
+end
+```
+
+---
+
+## Step 7: プロジェクトポリシー
+
+**app/policies/project_policy.rb:**
+```ruby
+# frozen_string_literal: true
+
+class ProjectPolicy < ApplicationPolicy
+  def index?
+    # 組織のメンバーなら一覧取得可能
+    membership.present?
+  end
+
+  def show?
+    # メンバーまたはプロジェクトメンバーなら閲覧可能
+    return true if membership.present?
+
+    record.members.exists?(id: user.id)
+  end
+
+  def create?
+    # メンバー以上なら作成可能
+    organization_member? || organization_admin? || organization_owner?
+  end
+
+  def update?
+    return true if organization_admin? || organization_owner?
+
+    # 自分が作成したプロジェクトのみ編集可能
+    record.owned_by?(user)
+  end
+
+  def destroy?
+    return true if organization_admin? || organization_owner?
+
+    # 自分が作成したプロジェクトのみ削除可能
+    record.owned_by?(user)
+  end
+
+  def archive?
+    update?
+  end
+
+  def manage_members?
+    # プロジェクトオーナーまたは組織管理者
+    record.owned_by?(user) || organization_admin? || organization_owner?
+  end
+
+  class Scope < ApplicationPolicy::Scope
+    def resolve
+      # 組織内の可視プロジェクトを返す
+      if user_membership
+        scope.visible.where(organization_id: organization_ids)
+      else
+        scope.none
+      end
+    end
+
+    private
+
+    def user_membership
+      @user_membership ||= user.memberships.accepted
+    end
+
+    def organization_ids
+      user_membership.pluck(:organization_id)
     end
   end
 end
 ```
 
-マイグレーション実行：
+---
 
-```bash
-rails db:migrate
+## Step 8: タスクポリシー
+
+**app/policies/task_policy.rb:**
+```ruby
+# frozen_string_literal: true
+
+class TaskPolicy < ApplicationPolicy
+  delegate :organization, to: :project
+
+  def index?
+    project_accessible?
+  end
+
+  def show?
+    project_accessible?
+  end
+
+  def create?
+    project_editable?
+  end
+
+  def update?
+    return true if project_admin?
+    return true if record.assignee_id == user.id
+
+    project_editable?
+  end
+
+  def destroy?
+    return true if project_admin?
+
+    record.created_by_id == user.id
+  end
+
+  def assign?
+    project_editable?
+  end
+
+  class Scope < ApplicationPolicy::Scope
+    def resolve
+      # プロジェクトにアクセスできるタスクのみ
+      project_ids = ProjectPolicy::Scope.new(user, Project).resolve.pluck(:id)
+      scope.where(project_id: project_ids)
+    end
+  end
+
+  private
+
+  def project
+    record.project
+  end
+
+  def project_accessible?
+    ProjectPolicy.new(user, project).show?
+  end
+
+  def project_editable?
+    membership = user.memberships.find_by(organization: project.organization)
+    return false unless membership
+
+    !membership.role_viewer?
+  end
+
+  def project_admin?
+    ProjectPolicy.new(user, project).manage_members?
+  end
+end
 ```
 
 ---
 
-## Step 3: モデルの設定
+## Step 9: コントローラーへの統合
 
-**app/models/project.rb**
+**app/controllers/api/v1/base_controller.rb に追加:**
 ```ruby
-class Project < ApplicationRecord
-  belongs_to :user
+# frozen_string_literal: true
 
-  validates :name, presence: true, length: { maximum: 100 }
-  validates :description, length: { maximum: 500 }
-end
-```
-
-**app/models/user.rb** にアソシエーションを追加
-```ruby
-class User < ApplicationRecord
-  has_secure_password
-  has_many :projects, dependent: :destroy  # 追加
-
-  # ... 以下同じ
-end
-```
-
----
-
-## Step 4: Projectsコントローラーの作成
-
-```bash
-rails generate controller Api::V1::Projects
-```
-
-**app/controllers/api/v1/projects_controller.rb**
-```ruby
 module Api
   module V1
-    class ProjectsController < ApplicationController
-      before_action :authenticate_user!
-      before_action :set_project, only: [:show, :update, :destroy]
+    class BaseController < ApplicationController
+      include Pundit::Authorization
 
-      # GET /api/v1/projects
+      after_action :verify_authorized, except: :index
+      after_action :verify_policy_scoped, only: :index
+
+      rescue_from Pundit::NotAuthorizedError, with: :handle_forbidden
+
+      private
+
+      def handle_forbidden(exception)
+        render_error(
+          code: "forbidden",
+          message: I18n.t("errors.forbidden"),
+          status: :forbidden,
+          details: { policy: exception.policy.class.to_s }
+        )
+      end
+
+      def current_organization
+        @current_organization ||= Organization.find_by!(
+          slug: params[:organization_slug]
+        )
+      rescue ActiveRecord::RecordNotFound
+        render_error(
+          code: "organization_not_found",
+          message: "Organization not found",
+          status: :not_found
+        )
+      end
+    end
+  end
+end
+```
+
+**app/controllers/api/v1/projects_controller.rb:**
+```ruby
+# frozen_string_literal: true
+
+module Api
+  module V1
+    class ProjectsController < BaseController
+      before_action :authenticate!
+      before_action :set_organization
+      before_action :set_project, only: %i[show update destroy archive]
+
       def index
-        projects = current_user.projects.order(created_at: :desc)
-        render json: { projects: projects }
+        projects = policy_scope(Project)
+                   .where(organization: @organization)
+        projects = apply_filters(projects)
+
+        pagy, records = pagy(projects)
+
+        render_success(
+          ProjectSerializer.render_as_hash(records, view: :list),
+          meta: pagination_meta(pagy)
+        )
       end
 
-      # GET /api/v1/projects/:id
       def show
-        render json: { project: @project }
+        authorize @project
+
+        render_success(
+          ProjectSerializer.render_as_hash(@project, view: :detail)
+        )
       end
 
-      # POST /api/v1/projects
       def create
-        project = current_user.projects.build(project_params)
+        @project = @organization.projects.build(project_params)
+        @project.owner = current_user
 
-        if project.save
-          render json: { project: project }, status: :created
+        authorize @project
+
+        if @project.save
+          render_created(ProjectSerializer.render_as_hash(@project))
         else
-          render json: { errors: project.errors.full_messages }, status: :unprocessable_entity
+          raise Errors::ValidationError.new(
+            details: @project.errors.to_hash
+          )
         end
       end
 
-      # PATCH /api/v1/projects/:id
       def update
+        authorize @project
+
         if @project.update(project_params)
-          render json: { project: @project }
+          render_success(ProjectSerializer.render_as_hash(@project))
         else
-          render json: { errors: @project.errors.full_messages }, status: :unprocessable_entity
+          raise Errors::ValidationError.new(
+            details: @project.errors.to_hash
+          )
         end
       end
 
-      # DELETE /api/v1/projects/:id
       def destroy
-        @project.destroy
-        render json: { message: 'プロジェクトを削除しました' }
+        authorize @project
+
+        @project.update!(status: :deleted)
+
+        render_no_content
+      end
+
+      def archive
+        authorize @project
+
+        @project.update!(status: :archived)
+
+        render_success(ProjectSerializer.render_as_hash(@project))
       end
 
       private
 
+      def set_organization
+        @organization = Organization.find_by!(slug: params[:organization_slug])
+      end
+
       def set_project
-        @project = current_user.projects.find(params[:id])
+        @project = @organization.projects.find(params[:id])
       end
 
       def project_params
         params.require(:project).permit(:name, :description)
       end
+
+      def apply_filters(scope)
+        scope = scope.where(status: params[:status]) if params[:status].present?
+        scope = scope.where("name ILIKE ?", "%#{params[:q]}%") if params[:q].present?
+        scope.order(created_at: :desc)
+      end
     end
   end
 end
@@ -153,898 +639,264 @@ end
 
 ---
 
-## Step 5: ルーティングの設定
+## Step 10: 組織スコープ付きルーティング
 
-**config/routes.rb** を更新：
-
+**config/routes.rb:**
 ```ruby
+# frozen_string_literal: true
+
 Rails.application.routes.draw do
   namespace :api do
     namespace :v1 do
-      get 'health', to: 'health#index'
+      # ヘルスチェック
+      get "health", to: "health#index"
 
+      # 認証
       namespace :auth do
-        post 'signup', to: 'registrations#create'
-        post 'login', to: 'sessions#create'
-        get 'me', to: 'me#show'
+        post "signup", to: "registrations#create"
+        post "login", to: "sessions#create"
+        post "refresh", to: "sessions#refresh"
+        delete "logout", to: "sessions#destroy"
+        get "me", to: "me#show"
       end
 
-      resources :projects
+      # 組織管理
+      resources :organizations, param: :slug, only: %i[index show create update] do
+        # 組織メンバー
+        resources :memberships, only: %i[index create destroy] do
+          member do
+            patch :update_role
+          end
+        end
+
+        # プロジェクト
+        resources :projects do
+          member do
+            patch :archive
+          end
+
+          # タスク
+          resources :tasks do
+            member do
+              patch :assign
+              patch :change_status
+            end
+          end
+        end
+      end
     end
   end
 end
 ```
 
-ルーティング確認：
+---
 
-```bash
-rails routes | grep projects
-```
+## Step 11: 認可のテスト
 
-```
-api_v1_projects     GET    /api/v1/projects(.:format)          api/v1/projects#index
-                    POST   /api/v1/projects(.:format)          api/v1/projects#create
-api_v1_project      GET    /api/v1/projects/:id(.:format)      api/v1/projects#show
-                    PATCH  /api/v1/projects/:id(.:format)      api/v1/projects#update
-                    DELETE /api/v1/projects/:id(.:format)      api/v1/projects#destroy
+**spec/policies/project_policy_spec.rb:**
+```ruby
+# frozen_string_literal: true
+
+require "rails_helper"
+
+RSpec.describe ProjectPolicy, type: :policy do
+  let(:organization) { create(:organization) }
+  let(:project) { create(:project, organization: organization) }
+
+  subject { described_class }
+
+  describe "index?" do
+    context "組織のメンバーの場合" do
+      let(:user) { create(:user) }
+      before { create(:membership, user: user, organization: organization, role: :member) }
+
+      it { expect(subject.new(user, project).index?).to be true }
+    end
+
+    context "組織外のユーザーの場合" do
+      let(:user) { create(:user) }
+
+      it { expect(subject.new(user, project).index?).to be false }
+    end
+  end
+
+  describe "create?" do
+    context "viewerの場合" do
+      let(:user) { create(:user) }
+      before { create(:membership, user: user, organization: organization, role: :viewer) }
+
+      it { expect(subject.new(user, project).create?).to be false }
+    end
+
+    context "memberの場合" do
+      let(:user) { create(:user) }
+      before { create(:membership, user: user, organization: organization, role: :member) }
+
+      it { expect(subject.new(user, project).create?).to be true }
+    end
+  end
+
+  describe "update?" do
+    let(:owner) { project.owner }
+    let(:admin_user) { create(:user) }
+    let(:member_user) { create(:user) }
+
+    before do
+      create(:membership, user: owner, organization: organization, role: :member)
+      create(:membership, user: admin_user, organization: organization, role: :admin)
+      create(:membership, user: member_user, organization: organization, role: :member)
+    end
+
+    it "プロジェクトオーナーは編集可能" do
+      expect(subject.new(owner, project).update?).to be true
+    end
+
+    it "管理者は編集可能" do
+      expect(subject.new(admin_user, project).update?).to be true
+    end
+
+    it "他のメンバーは編集不可" do
+      expect(subject.new(member_user, project).update?).to be false
+    end
+  end
+
+  describe "Scope" do
+    let(:user) { create(:user) }
+    let(:other_org) { create(:organization) }
+
+    before do
+      create(:membership, user: user, organization: organization, role: :member, accepted_at: Time.current)
+      create(:project, organization: organization)
+      create(:project, organization: other_org)
+    end
+
+    it "所属組織のプロジェクトのみ返す" do
+      result = described_class::Scope.new(user, Project.all).resolve
+      expect(result.pluck(:organization_id).uniq).to eq([organization.id])
+    end
+  end
+end
 ```
 
 ---
 
-## Step 6: Rails APIの動作確認
-
-サーバーを起動してテスト：
-
-```bash
-rails s
-```
-
-### プロジェクト作成のテスト
-
-```bash
-# まずログインしてトークン取得
-TOKEN=$(curl -s -X POST http://localhost:3000/api/v1/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"email": "test@example.com", "password": "password123"}' | jq -r '.token')
-
-# プロジェクト作成
-curl -X POST http://localhost:3000/api/v1/projects \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $TOKEN" \
-  -d '{
-    "project": {
-      "name": "最初のプロジェクト",
-      "description": "これはテストプロジェクトです"
-    }
-  }'
-```
-
----
-
-## Step 7: プロジェクトサービスの作成（React側）
-
-**src/services/projectService.js** (新規作成)
-```javascript
-import api from './api';
-
-export const getProjects = async () => {
-  const response = await api.get('/api/v1/projects');
-  return response.data;
-};
-
-export const getProject = async (id) => {
-  const response = await api.get(`/api/v1/projects/${id}`);
-  return response.data;
-};
-
-export const createProject = async (projectData) => {
-  const response = await api.post('/api/v1/projects', { project: projectData });
-  return response.data;
-};
-
-export const updateProject = async (id, projectData) => {
-  const response = await api.patch(`/api/v1/projects/${id}`, { project: projectData });
-  return response.data;
-};
-
-export const deleteProject = async (id) => {
-  const response = await api.delete(`/api/v1/projects/${id}`);
-  return response.data;
-};
-```
-
----
-
-## Step 8: プロジェクト一覧ページの作成
-
-**src/pages/Projects.jsx** (新規作成)
-```jsx
-import { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
-import { getProjects, deleteProject } from '../services/projectService';
-import './Projects.css';
-
-function Projects() {
-  const [projects, setProjects] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-
-  useEffect(() => {
-    fetchProjects();
-  }, []);
-
-  const fetchProjects = async () => {
-    try {
-      const data = await getProjects();
-      setProjects(data.projects);
-    } catch (err) {
-      setError('プロジェクトの取得に失敗しました');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleDelete = async (id, name) => {
-    if (!window.confirm(`「${name}」を削除しますか？`)) {
-      return;
-    }
-
-    try {
-      await deleteProject(id);
-      setProjects(projects.filter((p) => p.id !== id));
-    } catch (err) {
-      alert('削除に失敗しました');
-    }
-  };
-
-  if (loading) return <div className="loading">読み込み中...</div>;
-  if (error) return <div className="error">{error}</div>;
-
-  return (
-    <div className="projects-page">
-      <div className="projects-header">
-        <h1>プロジェクト一覧</h1>
-        <Link to="/projects/new" className="btn btn-primary">
-          新規作成
-        </Link>
-      </div>
-
-      {projects.length === 0 ? (
-        <div className="empty-state">
-          <p>プロジェクトがありません</p>
-          <p>「新規作成」ボタンからプロジェクトを作成しましょう</p>
-        </div>
-      ) : (
-        <div className="projects-grid">
-          {projects.map((project) => (
-            <div key={project.id} className="project-card">
-              <h2>{project.name}</h2>
-              <p>{project.description || '説明なし'}</p>
-              <div className="project-actions">
-                <Link to={`/projects/${project.id}`} className="btn btn-sm">
-                  詳細
-                </Link>
-                <Link to={`/projects/${project.id}/edit`} className="btn btn-sm">
-                  編集
-                </Link>
-                <button
-                  onClick={() => handleDelete(project.id, project.name)}
-                  className="btn btn-sm btn-danger"
-                >
-                  削除
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-export default Projects;
-```
-
-**src/pages/Projects.css** (新規作成)
-```css
-.projects-page {
-  padding: 2rem;
-  max-width: 1200px;
-  margin: 0 auto;
-}
-
-.projects-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 2rem;
-}
-
-.projects-header h1 {
-  margin: 0;
-  color: #1a1a2e;
-}
-
-.empty-state {
-  text-align: center;
-  padding: 3rem;
-  background: white;
-  border-radius: 8px;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-}
-
-.projects-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 1.5rem;
-}
-
-.project-card {
-  background: white;
-  border-radius: 8px;
-  padding: 1.5rem;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-}
-
-.project-card h2 {
-  margin: 0 0 0.5rem;
-  color: #1a1a2e;
-  font-size: 1.25rem;
-}
-
-.project-card p {
-  color: #666;
-  margin: 0 0 1rem;
-}
-
-.project-actions {
-  display: flex;
-  gap: 0.5rem;
-}
-
-.btn {
-  display: inline-block;
-  padding: 0.5rem 1rem;
-  border: none;
-  border-radius: 4px;
-  text-decoration: none;
-  cursor: pointer;
-  font-size: 0.875rem;
-}
-
-.btn-primary {
-  background-color: #1a1a2e;
-  color: white;
-}
-
-.btn-sm {
-  padding: 0.375rem 0.75rem;
-  font-size: 0.8rem;
-  background-color: #f0f0f0;
-  color: #333;
-}
-
-.btn-sm:hover {
-  background-color: #e0e0e0;
-}
-
-.btn-danger {
-  background-color: #dc3545;
-  color: white;
-}
-
-.btn-danger:hover {
-  background-color: #c82333;
-}
-
-.loading, .error {
-  text-align: center;
-  padding: 2rem;
-}
-
-.error {
-  color: #dc3545;
-}
-```
-
----
-
-## Step 9: プロジェクト作成・編集フォーム
-
-**src/pages/ProjectForm.jsx** (新規作成)
-```jsx
-import { useState, useEffect } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
-import { createProject, getProject, updateProject } from '../services/projectService';
-import './ProjectForm.css';
-
-function ProjectForm() {
-  const { id } = useParams();
-  const isEditing = !!id;
-  const navigate = useNavigate();
-
-  const [formData, setFormData] = useState({
-    name: '',
-    description: '',
-  });
-  const [errors, setErrors] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [fetching, setFetching] = useState(isEditing);
-
-  useEffect(() => {
-    if (isEditing) {
-      fetchProject();
-    }
-  }, [id]);
-
-  const fetchProject = async () => {
-    try {
-      const data = await getProject(id);
-      setFormData({
-        name: data.project.name,
-        description: data.project.description || '',
-      });
-    } catch (err) {
-      setErrors(['プロジェクトの取得に失敗しました']);
-    } finally {
-      setFetching(false);
-    }
-  };
-
-  const handleChange = (e) => {
-    const { name, value } = e.target;
-    setFormData((prev) => ({
-      ...prev,
-      [name]: value,
-    }));
-  };
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    setErrors([]);
-    setLoading(true);
-
-    try {
-      if (isEditing) {
-        await updateProject(id, formData);
-      } else {
-        await createProject(formData);
-      }
-      navigate('/projects');
-    } catch (err) {
-      setErrors(err.response?.data?.errors || ['保存に失敗しました']);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  if (fetching) {
-    return <div className="loading">読み込み中...</div>;
-  }
-
-  return (
-    <div className="project-form-page">
-      <h1>{isEditing ? 'プロジェクトを編集' : '新規プロジェクト'}</h1>
-
-      {errors.length > 0 && (
-        <div className="error-message">
-          <ul>
-            {errors.map((error, index) => (
-              <li key={index}>{error}</li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      <form onSubmit={handleSubmit} className="project-form">
-        <div className="form-group">
-          <label htmlFor="name">プロジェクト名 *</label>
-          <input
-            type="text"
-            id="name"
-            name="name"
-            value={formData.name}
-            onChange={handleChange}
-            required
-            maxLength={100}
-            disabled={loading}
-          />
-        </div>
-
-        <div className="form-group">
-          <label htmlFor="description">説明</label>
-          <textarea
-            id="description"
-            name="description"
-            value={formData.description}
-            onChange={handleChange}
-            rows={4}
-            maxLength={500}
-            disabled={loading}
-          />
-        </div>
-
-        <div className="form-actions">
-          <button
-            type="button"
-            onClick={() => navigate('/projects')}
-            className="btn btn-secondary"
-            disabled={loading}
-          >
-            キャンセル
-          </button>
-          <button type="submit" className="btn btn-primary" disabled={loading}>
-            {loading ? '保存中...' : '保存'}
-          </button>
-        </div>
-      </form>
-    </div>
-  );
-}
-
-export default ProjectForm;
-```
-
-**src/pages/ProjectForm.css** (新規作成)
-```css
-.project-form-page {
-  padding: 2rem;
-  max-width: 600px;
-  margin: 0 auto;
-}
-
-.project-form-page h1 {
-  margin: 0 0 1.5rem;
-  color: #1a1a2e;
-}
-
-.project-form {
-  background: white;
-  padding: 2rem;
-  border-radius: 8px;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-}
-
-.form-group {
-  margin-bottom: 1.5rem;
-}
-
-.form-group label {
-  display: block;
-  margin-bottom: 0.5rem;
-  font-weight: 500;
-  color: #333;
-}
-
-.form-group input,
-.form-group textarea {
-  width: 100%;
-  padding: 0.75rem;
-  border: 1px solid #ddd;
-  border-radius: 4px;
-  font-size: 1rem;
-  font-family: inherit;
-}
-
-.form-group input:focus,
-.form-group textarea:focus {
-  outline: none;
-  border-color: #1a1a2e;
-}
-
-.form-group textarea {
-  resize: vertical;
-  min-height: 100px;
-}
-
-.form-actions {
-  display: flex;
-  gap: 1rem;
-  justify-content: flex-end;
-}
-
-.btn-secondary {
-  background-color: #6c757d;
-  color: white;
-}
-
-.error-message {
-  background-color: #fee;
-  border: 1px solid #fcc;
-  color: #c00;
-  padding: 1rem;
-  border-radius: 4px;
-  margin-bottom: 1rem;
-}
-
-.error-message ul {
-  margin: 0;
-  padding-left: 1.25rem;
-}
-
-.loading {
-  text-align: center;
-  padding: 2rem;
-}
-```
-
----
-
-## Step 10: プロジェクト詳細ページ
-
-**src/pages/ProjectDetail.jsx** (新規作成)
-```jsx
-import { useState, useEffect } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
-import { getProject, deleteProject } from '../services/projectService';
-import './ProjectDetail.css';
-
-function ProjectDetail() {
-  const { id } = useParams();
-  const navigate = useNavigate();
-  const [project, setProject] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-
-  useEffect(() => {
-    fetchProject();
-  }, [id]);
-
-  const fetchProject = async () => {
-    try {
-      const data = await getProject(id);
-      setProject(data.project);
-    } catch (err) {
-      setError('プロジェクトの取得に失敗しました');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleDelete = async () => {
-    if (!window.confirm('このプロジェクトを削除しますか？')) {
-      return;
-    }
-
-    try {
-      await deleteProject(id);
-      navigate('/projects');
-    } catch (err) {
-      alert('削除に失敗しました');
-    }
-  };
-
-  if (loading) return <div className="loading">読み込み中...</div>;
-  if (error) return <div className="error">{error}</div>;
-  if (!project) return <div className="error">プロジェクトが見つかりません</div>;
-
-  return (
-    <div className="project-detail-page">
-      <div className="project-detail-header">
-        <Link to="/projects" className="back-link">
-          ← プロジェクト一覧に戻る
-        </Link>
-      </div>
-
-      <div className="project-detail-card">
-        <h1>{project.name}</h1>
-
-        <div className="project-meta">
-          <span>作成日: {new Date(project.created_at).toLocaleDateString('ja-JP')}</span>
-        </div>
-
-        <div className="project-description">
-          <h2>説明</h2>
-          <p>{project.description || '説明はありません'}</p>
-        </div>
-
-        <div className="project-detail-actions">
-          <Link to={`/projects/${id}/edit`} className="btn btn-primary">
-            編集
-          </Link>
-          <button onClick={handleDelete} className="btn btn-danger">
-            削除
-          </button>
-        </div>
-
-        <div className="tasks-section">
-          <h2>タスク</h2>
-          <p className="coming-soon">次のレッスンで実装します</p>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export default ProjectDetail;
-```
-
-**src/pages/ProjectDetail.css** (新規作成)
-```css
-.project-detail-page {
-  padding: 2rem;
-  max-width: 800px;
-  margin: 0 auto;
-}
-
-.project-detail-header {
-  margin-bottom: 1rem;
-}
-
-.back-link {
-  color: #666;
-  text-decoration: none;
-}
-
-.back-link:hover {
-  color: #1a1a2e;
-}
-
-.project-detail-card {
-  background: white;
-  border-radius: 8px;
-  padding: 2rem;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-}
-
-.project-detail-card h1 {
-  margin: 0 0 0.5rem;
-  color: #1a1a2e;
-}
-
-.project-meta {
-  color: #666;
-  font-size: 0.875rem;
-  margin-bottom: 1.5rem;
-}
-
-.project-description {
-  margin-bottom: 1.5rem;
-}
-
-.project-description h2 {
-  font-size: 1rem;
-  color: #666;
-  margin-bottom: 0.5rem;
-}
-
-.project-detail-actions {
-  display: flex;
-  gap: 1rem;
-  margin-bottom: 2rem;
-  padding-bottom: 2rem;
-  border-bottom: 1px solid #eee;
-}
-
-.tasks-section {
-  margin-top: 1.5rem;
-}
-
-.tasks-section h2 {
-  margin-bottom: 1rem;
-  color: #1a1a2e;
-}
-
-.coming-soon {
-  color: #999;
-  font-style: italic;
-}
-
-.loading, .error {
-  text-align: center;
-  padding: 2rem;
-}
-
-.error {
-  color: #dc3545;
-}
-```
-
----
-
-## Step 11: ルーティングの更新
-
-**src/App.jsx** を更新：
-
-```jsx
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
-import { AuthProvider } from './contexts/AuthContext';
-import Header from './components/Header';
-import Home from './pages/Home';
-import Login from './pages/Login';
-import Signup from './pages/Signup';
-import Projects from './pages/Projects';
-import ProjectForm from './pages/ProjectForm';
-import ProjectDetail from './pages/ProjectDetail';
-import ProtectedRoute from './components/ProtectedRoute';
-import './App.css';
-
-function App() {
-  return (
-    <BrowserRouter>
-      <AuthProvider>
-        <div className="app">
-          <Header
-            title="TaskFlow"
-            subtitle="シンプルなタスク管理アプリ"
-          />
-          <main className="main">
-            <Routes>
-              <Route path="/" element={<Home />} />
-              <Route path="/login" element={<Login />} />
-              <Route path="/signup" element={<Signup />} />
-
-              {/* プロジェクト関連のルート（認証必須） */}
-              <Route
-                path="/projects"
-                element={
-                  <ProtectedRoute>
-                    <Projects />
-                  </ProtectedRoute>
-                }
-              />
-              <Route
-                path="/projects/new"
-                element={
-                  <ProtectedRoute>
-                    <ProjectForm />
-                  </ProtectedRoute>
-                }
-              />
-              <Route
-                path="/projects/:id"
-                element={
-                  <ProtectedRoute>
-                    <ProjectDetail />
-                  </ProtectedRoute>
-                }
-              />
-              <Route
-                path="/projects/:id/edit"
-                element={
-                  <ProtectedRoute>
-                    <ProjectForm />
-                  </ProtectedRoute>
-                }
-              />
-            </Routes>
-          </main>
-          <footer className="footer">
-            <p>&copy; 2024 TaskFlow</p>
-          </footer>
-        </div>
-      </AuthProvider>
-    </BrowserRouter>
-  );
-}
-
-export default App;
-```
-
----
-
-## Step 12: ヘッダーにナビゲーション追加
-
-**src/components/Header.jsx** を更新：
-
-```jsx
-import { Link } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
-import './Header.css';
-
-function Header({ title, subtitle }) {
-  const { isAuthenticated, user, logout } = useAuth();
-
-  return (
-    <header className="header">
-      <div className="header-content">
-        <div className="header-title">
-          <Link to="/">
-            <h1>{title}</h1>
-          </Link>
-          <p>{subtitle}</p>
-        </div>
-
-        <nav className="header-nav">
-          {isAuthenticated ? (
-            <>
-              <Link to="/projects" className="nav-link">
-                プロジェクト
-              </Link>
-              <span className="user-name">{user.name}</span>
-              <button onClick={logout} className="nav-btn-logout">
-                ログアウト
-              </button>
-            </>
-          ) : (
-            <>
-              <Link to="/login" className="nav-link">
-                ログイン
-              </Link>
-              <Link to="/signup" className="nav-btn">
-                新規登録
-              </Link>
-            </>
-          )}
-        </nav>
-      </div>
-    </header>
-  );
-}
-
-export default Header;
-```
-
-**src/components/Header.css** に追加：
-
-```css
-.nav-btn-logout {
-  background-color: transparent;
-  color: white;
-  padding: 0.5rem 1rem;
-  border: 1px solid white;
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 0.875rem;
-}
-
-.nav-btn-logout:hover {
-  background-color: rgba(255, 255, 255, 0.1);
-}
-```
-
----
-
-## Step 13: 動作確認
-
-1. 両方のサーバーを起動
-2. ログインする
-3. ヘッダーの「プロジェクト」をクリック
-4. 「新規作成」からプロジェクトを作成
-5. 編集・削除が動作することを確認
-
----
-
-## Step 14: Gitにコミット
-
-```bash
-# Rails側
-cd ~/taskflow/taskflow-api
-git add .
-git commit -m "Add Project model and CRUD API"
-
-# React側
-cd ~/taskflow/taskflow-frontend
-git add .
-git commit -m "Add Project CRUD pages"
+## Step 12: ABAC（属性ベースアクセス制御）の拡張
+
+より細かい制御が必要な場合：
+
+**app/services/authorization/attribute_evaluator.rb:**
+```ruby
+# frozen_string_literal: true
+
+module Authorization
+  class AttributeEvaluator
+    attr_reader :user, :resource, :action, :context
+
+    def initialize(user:, resource:, action:, context: {})
+      @user = user
+      @resource = resource
+      @action = action
+      @context = context
+    end
+
+    def authorized?
+      rules.all? { |rule| evaluate_rule(rule) }
+    end
+
+    private
+
+    def rules
+      @rules ||= fetch_rules_for(resource.class.name, action)
+    end
+
+    def fetch_rules_for(resource_type, action)
+      # 設定やDBからルールを取得
+      case [resource_type, action]
+      when ["Task", "update"]
+        [
+          { type: :role, minimum: :member },
+          { type: :ownership, check: :assignee_or_creator },
+          { type: :time_window, check: :within_business_hours }
+        ]
+      else
+        [{ type: :role, minimum: :viewer }]
+      end
+    end
+
+    def evaluate_rule(rule)
+      case rule[:type]
+      when :role
+        check_role(rule[:minimum])
+      when :ownership
+        check_ownership(rule[:check])
+      when :time_window
+        check_time_window(rule[:check])
+      else
+        false
+      end
+    end
+
+    def check_role(minimum_role)
+      user_role_level >= role_level(minimum_role)
+    end
+
+    def check_ownership(check_type)
+      case check_type
+      when :assignee_or_creator
+        resource.respond_to?(:assignee_id) && resource.assignee_id == user.id ||
+          resource.respond_to?(:created_by_id) && resource.created_by_id == user.id
+      when :owner
+        resource.respond_to?(:owner_id) && resource.owner_id == user.id
+      else
+        false
+      end
+    end
+
+    def check_time_window(check_type)
+      case check_type
+      when :within_business_hours
+        current_hour = Time.current.hour
+        current_hour >= 9 && current_hour < 18
+      else
+        true
+      end
+    end
+
+    def user_role_level
+      @user_role_level ||= role_level(user.role)
+    end
+
+    def role_level(role)
+      { viewer: 0, member: 1, admin: 2, owner: 3 }[role.to_sym] || 0
+    end
+  end
+end
 ```
 
 ---
 
 ## まとめ
 
-このレッスンでは以下を学びました：
+このレッスンでは以下を実装しました：
 
-- Projectモデルの作成とバリデーション
-- RESTful APIエンドポイントの実装
-- before_actionによる認証とデータ取得
-- Reactでのプロジェクト一覧・詳細・フォーム画面
-- CRUD操作の実装パターン
-
-次のレッスンでは、タスク機能を追加してプロジェクトとの関連を実装します。
+- **RBAC 設計**: ロール階層とパーミッションマトリックス
+- **Pundit ポリシー**: リソースごとのアクセス制御
+- **組織モデル**: マルチテナントのサポート
+- **スコープ**: データアクセスの制限
+- **ABAC 拡張**: 属性ベースの細粒度制御
 
 ---
 
 ## チャレンジ課題
 
-1. プロジェクトに色を設定できる機能を追加してみましょう
+1. **カスタムロール**: 動的にロールを作成・管理できる機能を実装してください
 
-2. プロジェクトを名前で検索する機能を追加してみましょう
+2. **権限委譲**: 特定の権限を他のユーザーに一時的に委譲する機能を追加してください
 
-3. プロジェクト一覧の並び順（名前順、作成日順）を切り替えられるようにしてみましょう
+3. **監査ログ**: 認可判定の履歴を記録するシステムを実装してください
 
 ---
 
 ## 次のレッスン
 
-[Lesson 8: タスク機能（リレーションシップ）](./lesson-08.md)
+[Lesson 8: フロントエンド認証・認可](./lesson-08.md)

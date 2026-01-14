@@ -1,526 +1,813 @@
-# Lesson 3: Reactプロジェクトの作成
+# Lesson 3: React TypeScript プロジェクト
 
 ## このレッスンで学ぶこと
 
-- Viteを使ったReactプロジェクトの作成
-- Reactプロジェクトの構成理解
-- JSXの基本
-- コンポーネントの作成方法
-- 開発サーバーの起動と確認
+- Vite を使用した高速な React TypeScript 環境構築
+- 厳格な TypeScript 設定
+- ESLint + Prettier による一貫したコードスタイル
+- パスエイリアスとディレクトリ構成
+- 環境変数の型安全な管理
+
+## なぜ TypeScript なのか
+
+エンタープライズ開発において TypeScript は以下の利点をもたらします：
+
+- **型安全性**: コンパイル時にエラーを検出
+- **IDE サポート**: 強力な自動補完とリファクタリング
+- **ドキュメント効果**: 型定義がそのままドキュメントに
+- **チーム開発**: 契約としての型定義
 
 ## 前提条件
 
-- Lesson 1、2が完了していること
-- Node.js 20以上がインストールされていること
+- Lesson 1, 2 が完了していること
+- Node.js 22+ がインストールされていること
 
 ---
 
-## Step 1: Viteとは
-
-**Vite（ヴィート）**は、高速なフロントエンド開発ツールです。
-
-**Viteの特徴：**
-- 超高速な開発サーバー起動
-- ホットモジュールリプレイス（HMR）でコード変更が即座に反映
-- 本番ビルドも最適化済み
-- 設定が簡単
-
-従来のCreate React App（CRA）より圧倒的に高速なため、現在はViteが主流になっています。
-
----
-
-## Step 2: Reactプロジェクトの作成
-
-taskflowディレクトリに移動し、Reactプロジェクトを作成します：
+## Step 1: Vite プロジェクトの作成
 
 ```bash
-cd ~/taskflow
-npm create vite@latest taskflow-frontend -- --template react
-```
+cd ~/projects/taskflow
 
-プロジェクトディレクトリに移動し、依存関係をインストール：
+# Vite + React + TypeScript プロジェクトを作成
+npm create vite@latest taskflow-frontend -- --template react-ts
 
-```bash
 cd taskflow-frontend
+
+# 依存関係をインストール
 npm install
 ```
 
 ---
 
-## Step 3: プロジェクト構成の確認
+## Step 2: 必要なパッケージのインストール
 
-作成されたディレクトリ構成を確認しましょう：
+```bash
+# ルーティング
+npm install react-router-dom
 
+# 状態管理・データフェッチ
+npm install @tanstack/react-query zustand
+
+# HTTP クライアント
+npm install ky
+
+# フォーム・バリデーション
+npm install react-hook-form @hookform/resolvers zod
+
+# UI ユーティリティ
+npm install clsx tailwind-merge class-variance-authority
+npm install @radix-ui/react-slot @radix-ui/react-dialog @radix-ui/react-dropdown-menu
+
+# 日付処理
+npm install date-fns
+
+# アイコン
+npm install lucide-react
+
+# Tailwind CSS
+npm install -D tailwindcss postcss autoprefixer
+npx tailwindcss init -p
+
+# 開発ツール
+npm install -D @types/node
+npm install -D eslint @typescript-eslint/eslint-plugin @typescript-eslint/parser
+npm install -D eslint-plugin-react eslint-plugin-react-hooks eslint-plugin-import
+npm install -D prettier eslint-config-prettier eslint-plugin-prettier
+npm install -D @tanstack/eslint-plugin-query
 ```
-taskflow-frontend/
-├── node_modules/       # 依存パッケージ
-├── public/             # 静的ファイル
-│   └── vite.svg
-├── src/                # ソースコード
-│   ├── assets/         # 画像などのアセット
-│   ├── App.css         # Appコンポーネントのスタイル
-│   ├── App.jsx         # メインのAppコンポーネント
-│   ├── index.css       # グローバルスタイル
-│   └── main.jsx        # エントリーポイント
-├── index.html          # HTMLテンプレート
-├── package.json        # プロジェクト設定と依存関係
-└── vite.config.js      # Viteの設定
-```
-
-### 重要なファイルの説明
-
-**index.html**
-```html
-<!DOCTYPE html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Vite + React</title>
-  </head>
-  <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.jsx"></script>
-  </body>
-</html>
-```
-
-ReactアプリはこのHTMLの`<div id="root">`の中にレンダリングされます。
-
-**src/main.jsx**
-```jsx
-import React from 'react'
-import ReactDOM from 'react-dom/client'
-import App from './App.jsx'
-import './index.css'
-
-ReactDOM.createRoot(document.getElementById('root')).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>,
-)
-```
-
-これがReactアプリのエントリーポイントです。`App`コンポーネントを`#root`要素にレンダリングしています。
 
 ---
 
-## Step 4: 開発サーバーの起動
+## Step 3: TypeScript 設定
 
-開発サーバーを起動しましょう：
+**tsconfig.json:**
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "skipLibCheck": true,
+
+    /* Bundler mode */
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "jsx": "react-jsx",
+
+    /* Strict Type-Checking */
+    "strict": true,
+    "noImplicitAny": true,
+    "strictNullChecks": true,
+    "strictFunctionTypes": true,
+    "strictBindCallApply": true,
+    "strictPropertyInitialization": true,
+    "noImplicitThis": true,
+    "useUnknownInCatchVariables": true,
+    "alwaysStrict": true,
+
+    /* Additional Checks */
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noPropertyAccessFromIndexSignature": true,
+
+    /* Path Aliases */
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["src/*"],
+      "@/components/*": ["src/components/*"],
+      "@/features/*": ["src/features/*"],
+      "@/lib/*": ["src/lib/*"],
+      "@/hooks/*": ["src/hooks/*"],
+      "@/types/*": ["src/types/*"]
+    }
+  },
+  "include": ["src"],
+  "references": [{ "path": "./tsconfig.node.json" }]
+}
+```
+
+**tsconfig.node.json:**
+```json
+{
+  "compilerOptions": {
+    "composite": true,
+    "skipLibCheck": true,
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowSyntheticDefaultImports": true,
+    "strict": true
+  },
+  "include": ["vite.config.ts"]
+}
+```
+
+---
+
+## Step 4: Vite 設定
+
+**vite.config.ts:**
+```typescript
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import path from 'path';
+
+export default defineConfig({
+  plugins: [react()],
+  resolve: {
+    alias: {
+      '@': path.resolve(__dirname, './src'),
+    },
+  },
+  server: {
+    port: 5173,
+    host: true,
+    proxy: {
+      '/api': {
+        target: 'http://localhost:3000',
+        changeOrigin: true,
+      },
+    },
+  },
+  build: {
+    sourcemap: true,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          vendor: ['react', 'react-dom', 'react-router-dom'],
+          query: ['@tanstack/react-query'],
+        },
+      },
+    },
+  },
+  test: {
+    globals: true,
+    environment: 'jsdom',
+    setupFiles: './src/test/setup.ts',
+    css: true,
+  },
+});
+```
+
+---
+
+## Step 5: ESLint 設定
+
+**eslint.config.js:**
+```javascript
+import js from '@eslint/js';
+import globals from 'globals';
+import reactHooks from 'eslint-plugin-react-hooks';
+import reactRefresh from 'eslint-plugin-react-refresh';
+import tseslint from 'typescript-eslint';
+import importPlugin from 'eslint-plugin-import';
+import prettier from 'eslint-plugin-prettier';
+
+export default tseslint.config(
+  { ignores: ['dist', 'node_modules', 'coverage'] },
+  {
+    extends: [js.configs.recommended, ...tseslint.configs.strictTypeChecked],
+    files: ['**/*.{ts,tsx}'],
+    languageOptions: {
+      ecmaVersion: 2022,
+      globals: globals.browser,
+      parserOptions: {
+        project: ['./tsconfig.json', './tsconfig.node.json'],
+        tsconfigRootDir: import.meta.dirname,
+      },
+    },
+    plugins: {
+      'react-hooks': reactHooks,
+      'react-refresh': reactRefresh,
+      import: importPlugin,
+      prettier: prettier,
+    },
+    rules: {
+      ...reactHooks.configs.recommended.rules,
+      'react-refresh/only-export-components': [
+        'warn',
+        { allowConstantExport: true },
+      ],
+      'prettier/prettier': 'error',
+
+      // Import rules
+      'import/order': [
+        'error',
+        {
+          groups: [
+            'builtin',
+            'external',
+            'internal',
+            ['parent', 'sibling'],
+            'index',
+            'type',
+          ],
+          'newlines-between': 'always',
+          alphabetize: { order: 'asc', caseInsensitive: true },
+        },
+      ],
+      'import/no-duplicates': 'error',
+
+      // TypeScript specific
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        { argsIgnorePattern: '^_' },
+      ],
+      '@typescript-eslint/consistent-type-imports': [
+        'error',
+        { prefer: 'type-imports' },
+      ],
+      '@typescript-eslint/no-misused-promises': [
+        'error',
+        { checksVoidReturn: { attributes: false } },
+      ],
+    },
+  }
+);
+```
+
+**.prettierrc:**
+```json
+{
+  "semi": true,
+  "singleQuote": true,
+  "tabWidth": 2,
+  "trailingComma": "es5",
+  "printWidth": 100,
+  "bracketSpacing": true,
+  "arrowParens": "always",
+  "endOfLine": "lf"
+}
+```
+
+---
+
+## Step 6: Tailwind CSS 設定
+
+**tailwind.config.js:**
+```javascript
+/** @type {import('tailwindcss').Config} */
+export default {
+  darkMode: ['class'],
+  content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
+  theme: {
+    extend: {
+      colors: {
+        border: 'hsl(var(--border))',
+        input: 'hsl(var(--input))',
+        ring: 'hsl(var(--ring))',
+        background: 'hsl(var(--background))',
+        foreground: 'hsl(var(--foreground))',
+        primary: {
+          DEFAULT: 'hsl(var(--primary))',
+          foreground: 'hsl(var(--primary-foreground))',
+        },
+        secondary: {
+          DEFAULT: 'hsl(var(--secondary))',
+          foreground: 'hsl(var(--secondary-foreground))',
+        },
+        destructive: {
+          DEFAULT: 'hsl(var(--destructive))',
+          foreground: 'hsl(var(--destructive-foreground))',
+        },
+        muted: {
+          DEFAULT: 'hsl(var(--muted))',
+          foreground: 'hsl(var(--muted-foreground))',
+        },
+        accent: {
+          DEFAULT: 'hsl(var(--accent))',
+          foreground: 'hsl(var(--accent-foreground))',
+        },
+      },
+      borderRadius: {
+        lg: 'var(--radius)',
+        md: 'calc(var(--radius) - 2px)',
+        sm: 'calc(var(--radius) - 4px)',
+      },
+    },
+  },
+  plugins: [],
+};
+```
+
+**src/index.css:**
+```css
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 222.2 84% 4.9%;
+    --muted: 210 40% 96.1%;
+    --muted-foreground: 215.4 16.3% 46.9%;
+    --border: 214.3 31.8% 91.4%;
+    --input: 214.3 31.8% 91.4%;
+    --primary: 222.2 47.4% 11.2%;
+    --primary-foreground: 210 40% 98%;
+    --secondary: 210 40% 96.1%;
+    --secondary-foreground: 222.2 47.4% 11.2%;
+    --accent: 210 40% 96.1%;
+    --accent-foreground: 222.2 47.4% 11.2%;
+    --destructive: 0 84.2% 60.2%;
+    --destructive-foreground: 210 40% 98%;
+    --ring: 222.2 84% 4.9%;
+    --radius: 0.5rem;
+  }
+
+  .dark {
+    --background: 222.2 84% 4.9%;
+    --foreground: 210 40% 98%;
+    --muted: 217.2 32.6% 17.5%;
+    --muted-foreground: 215 20.2% 65.1%;
+    --border: 217.2 32.6% 17.5%;
+    --input: 217.2 32.6% 17.5%;
+    --primary: 210 40% 98%;
+    --primary-foreground: 222.2 47.4% 11.2%;
+    --secondary: 217.2 32.6% 17.5%;
+    --secondary-foreground: 210 40% 98%;
+    --accent: 217.2 32.6% 17.5%;
+    --accent-foreground: 210 40% 98%;
+    --destructive: 0 62.8% 30.6%;
+    --destructive-foreground: 210 40% 98%;
+    --ring: 212.7 26.8% 83.9%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+}
+```
+
+---
+
+## Step 7: ディレクトリ構成
+
+```bash
+mkdir -p src/{components,features,hooks,lib,types,test}
+mkdir -p src/components/{ui,layout}
+mkdir -p src/features/{auth,projects,tasks}
+mkdir -p src/lib/{api,utils}
+```
+
+### 構成の説明
+
+```
+src/
+├── components/          # 共通コンポーネント
+│   ├── ui/             # 基本UIコンポーネント
+│   └── layout/         # レイアウトコンポーネント
+├── features/           # 機能別モジュール
+│   ├── auth/           # 認証機能
+│   ├── projects/       # プロジェクト機能
+│   └── tasks/          # タスク機能
+├── hooks/              # 共通カスタムフック
+├── lib/                # ユーティリティ
+│   ├── api/            # API クライアント設定
+│   └── utils/          # ヘルパー関数
+├── types/              # グローバル型定義
+└── test/               # テスト設定
+```
+
+---
+
+## Step 8: 環境変数の型安全な管理
+
+**src/lib/env.ts:**
+```typescript
+import { z } from 'zod';
+
+const envSchema = z.object({
+  VITE_API_URL: z.string().url().default('http://localhost:3000'),
+  VITE_APP_NAME: z.string().default('TaskFlow'),
+  VITE_APP_ENV: z.enum(['development', 'staging', 'production']).default('development'),
+});
+
+type Env = z.infer<typeof envSchema>;
+
+function validateEnv(): Env {
+  const parsed = envSchema.safeParse(import.meta.env);
+
+  if (!parsed.success) {
+    console.error('Invalid environment variables:', parsed.error.flatten().fieldErrors);
+    throw new Error('Invalid environment variables');
+  }
+
+  return parsed.data;
+}
+
+export const env = validateEnv();
+```
+
+**.env:**
+```bash
+VITE_API_URL=http://localhost:3000
+VITE_APP_NAME=TaskFlow
+VITE_APP_ENV=development
+```
+
+**src/vite-env.d.ts:**
+```typescript
+/// <reference types="vite/client" />
+
+interface ImportMetaEnv {
+  readonly VITE_API_URL: string;
+  readonly VITE_APP_NAME: string;
+  readonly VITE_APP_ENV: 'development' | 'staging' | 'production';
+}
+
+interface ImportMeta {
+  readonly env: ImportMetaEnv;
+}
+```
+
+---
+
+## Step 9: API クライアント設定
+
+**src/lib/api/client.ts:**
+```typescript
+import ky from 'ky';
+
+import { env } from '@/lib/env';
+
+export const apiClient = ky.create({
+  prefixUrl: env.VITE_API_URL,
+  headers: {
+    'Content-Type': 'application/json',
+  },
+  hooks: {
+    beforeRequest: [
+      (request) => {
+        const token = localStorage.getItem('accessToken');
+        if (token) {
+          request.headers.set('Authorization', `Bearer ${token}`);
+        }
+      },
+    ],
+    afterResponse: [
+      async (_request, _options, response) => {
+        if (response.status === 401) {
+          localStorage.removeItem('accessToken');
+          window.location.href = '/login';
+        }
+        return response;
+      },
+    ],
+  },
+  retry: {
+    limit: 2,
+    methods: ['get', 'put', 'delete'],
+    statusCodes: [408, 500, 502, 503, 504],
+  },
+  timeout: 30000,
+});
+```
+
+**src/lib/api/types.ts:**
+```typescript
+export interface ApiResponse<T> {
+  data: T;
+  meta?: {
+    currentPage: number;
+    totalPages: number;
+    totalCount: number;
+    perPage: number;
+  };
+}
+
+export interface ApiError {
+  error: {
+    code: string;
+    message: string;
+    details?: Record<string, string[]>;
+  };
+}
+```
+
+---
+
+## Step 10: ユーティリティ関数
+
+**src/lib/utils/cn.ts:**
+```typescript
+import { clsx, type ClassValue } from 'clsx';
+import { twMerge } from 'tailwind-merge';
+
+export function cn(...inputs: ClassValue[]): string {
+  return twMerge(clsx(inputs));
+}
+```
+
+**src/lib/utils/format.ts:**
+```typescript
+import { format, formatDistanceToNow, parseISO } from 'date-fns';
+import { ja } from 'date-fns/locale';
+
+export function formatDate(dateString: string, formatStr = 'yyyy/MM/dd'): string {
+  return format(parseISO(dateString), formatStr, { locale: ja });
+}
+
+export function formatDateTime(dateString: string): string {
+  return format(parseISO(dateString), 'yyyy/MM/dd HH:mm', { locale: ja });
+}
+
+export function formatRelative(dateString: string): string {
+  return formatDistanceToNow(parseISO(dateString), { addSuffix: true, locale: ja });
+}
+```
+
+---
+
+## Step 11: 基本 UI コンポーネント
+
+**src/components/ui/button.tsx:**
+```typescript
+import { Slot } from '@radix-ui/react-slot';
+import { cva, type VariantProps } from 'class-variance-authority';
+import { forwardRef } from 'react';
+
+import { cn } from '@/lib/utils/cn';
+
+import type { ButtonHTMLAttributes } from 'react';
+
+const buttonVariants = cva(
+  'inline-flex items-center justify-center whitespace-nowrap rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50',
+  {
+    variants: {
+      variant: {
+        default: 'bg-primary text-primary-foreground hover:bg-primary/90',
+        destructive: 'bg-destructive text-destructive-foreground hover:bg-destructive/90',
+        outline: 'border border-input bg-background hover:bg-accent',
+        secondary: 'bg-secondary text-secondary-foreground hover:bg-secondary/80',
+        ghost: 'hover:bg-accent hover:text-accent-foreground',
+        link: 'text-primary underline-offset-4 hover:underline',
+      },
+      size: {
+        default: 'h-10 px-4 py-2',
+        sm: 'h-9 rounded-md px-3',
+        lg: 'h-11 rounded-md px-8',
+        icon: 'h-10 w-10',
+      },
+    },
+    defaultVariants: {
+      variant: 'default',
+      size: 'default',
+    },
+  }
+);
+
+export interface ButtonProps
+  extends ButtonHTMLAttributes<HTMLButtonElement>,
+    VariantProps<typeof buttonVariants> {
+  asChild?: boolean;
+}
+
+export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
+  ({ className, variant, size, asChild = false, ...props }, ref) => {
+    const Comp = asChild ? Slot : 'button';
+    return <Comp className={cn(buttonVariants({ variant, size, className }))} ref={ref} {...props} />;
+  }
+);
+
+Button.displayName = 'Button';
+```
+
+**src/components/ui/input.tsx:**
+```typescript
+import { forwardRef } from 'react';
+
+import { cn } from '@/lib/utils/cn';
+
+import type { InputHTMLAttributes } from 'react';
+
+export interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
+  error?: string;
+}
+
+export const Input = forwardRef<HTMLInputElement, InputProps>(
+  ({ className, type, error, ...props }, ref) => {
+    return (
+      <div className="w-full">
+        <input
+          type={type}
+          className={cn(
+            'flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
+            error && 'border-destructive focus-visible:ring-destructive',
+            className
+          )}
+          ref={ref}
+          {...props}
+        />
+        {error && <p className="mt-1 text-sm text-destructive">{error}</p>}
+      </div>
+    );
+  }
+);
+
+Input.displayName = 'Input';
+```
+
+---
+
+## Step 12: アプリケーションのエントリーポイント
+
+**src/main.tsx:**
+```typescript
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { ReactQueryDevtools } from '@tanstack/react-query-devtools';
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { BrowserRouter } from 'react-router-dom';
+
+import { App } from './App';
+
+import './index.css';
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 1000 * 60,
+      retry: 1,
+      refetchOnWindowFocus: false,
+    },
+  },
+});
+
+const rootElement = document.getElementById('root');
+if (!rootElement) {
+  throw new Error('Root element not found');
+}
+
+createRoot(rootElement).render(
+  <StrictMode>
+    <QueryClientProvider client={queryClient}>
+      <BrowserRouter>
+        <App />
+      </BrowserRouter>
+      <ReactQueryDevtools initialIsOpen={false} />
+    </QueryClientProvider>
+  </StrictMode>
+);
+```
+
+**src/App.tsx:**
+```typescript
+import { Routes, Route } from 'react-router-dom';
+
+function HomePage() {
+  return (
+    <div className="flex min-h-screen items-center justify-center">
+      <div className="text-center">
+        <h1 className="text-4xl font-bold">TaskFlow Pro</h1>
+        <p className="mt-2 text-muted-foreground">エンタープライズタスク管理システム</p>
+      </div>
+    </div>
+  );
+}
+
+export function App() {
+  return (
+    <Routes>
+      <Route path="/" element={<HomePage />} />
+    </Routes>
+  );
+}
+```
+
+---
+
+## Step 13: package.json スクリプト
+
+```json
+{
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "check": "npm run typecheck && npm run lint && npm run format:check"
+  }
+}
+```
+
+---
+
+## Step 14: 動作確認
 
 ```bash
 npm run dev
 ```
 
-以下のような出力が表示されます：
-
-```
-  VITE v5.0.0  ready in 300 ms
-
-  ➜  Local:   http://localhost:5173/
-  ➜  Network: use --host to expose
-  ➜  press h + enter to show help
-```
-
-ブラウザで `http://localhost:5173` にアクセスすると、Vite + Reactのデモページが表示されます。
-
----
-
-## Step 5: JSXの基本
-
-ReactではJSXという構文を使います。JSXはJavaScriptの中にHTMLのような記述ができる拡張構文です。
-
-**通常のJavaScript：**
-```javascript
-const element = React.createElement('h1', null, 'Hello, World!');
-```
-
-**JSX：**
-```jsx
-const element = <h1>Hello, World!</h1>;
-```
-
-JSXの方が直感的で読みやすいですね。
-
-### JSXのルール
-
-1. **必ず1つの親要素で囲む**
-```jsx
-// ❌ エラー
-return (
-  <h1>Title</h1>
-  <p>Content</p>
-)
-
-// ✅ OK - divで囲む
-return (
-  <div>
-    <h1>Title</h1>
-    <p>Content</p>
-  </div>
-)
-
-// ✅ OK - フラグメントを使う
-return (
-  <>
-    <h1>Title</h1>
-    <p>Content</p>
-  </>
-)
-```
-
-2. **classではなくclassNameを使う**
-```jsx
-// ❌ classはJavaScriptの予約語
-<div class="container">
-
-// ✅ classNameを使う
-<div className="container">
-```
-
-3. **JavaScriptの式は{}で囲む**
-```jsx
-const name = "TaskFlow";
-return <h1>Welcome to {name}</h1>;
-```
-
----
-
-## Step 6: 最初のコンポーネントを作成
-
-Appコンポーネントを編集して、TaskFlowの基本画面を作りましょう。
-
-**src/App.jsx**
-```jsx
-import './App.css'
-
-function App() {
-  return (
-    <div className="app">
-      <header className="header">
-        <h1>TaskFlow</h1>
-        <p>シンプルなタスク管理アプリ</p>
-      </header>
-
-      <main className="main">
-        <section className="welcome">
-          <h2>ようこそ！</h2>
-          <p>TaskFlowは、プロジェクトとタスクを管理するためのアプリケーションです。</p>
-        </section>
-      </main>
-
-      <footer className="footer">
-        <p>&copy; 2024 TaskFlow</p>
-      </footer>
-    </div>
-  )
-}
-
-export default App
-```
-
-**src/App.css**
-```css
-.app {
-  min-height: 100vh;
-  display: flex;
-  flex-direction: column;
-}
-
-.header {
-  background-color: #1a1a2e;
-  color: white;
-  padding: 2rem;
-  text-align: center;
-}
-
-.header h1 {
-  margin: 0;
-  font-size: 2.5rem;
-}
-
-.header p {
-  margin: 0.5rem 0 0;
-  opacity: 0.8;
-}
-
-.main {
-  flex: 1;
-  padding: 2rem;
-  max-width: 800px;
-  margin: 0 auto;
-  width: 100%;
-}
-
-.welcome {
-  background: white;
-  border-radius: 8px;
-  padding: 2rem;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-}
-
-.welcome h2 {
-  margin-top: 0;
-  color: #1a1a2e;
-}
-
-.footer {
-  background-color: #f5f5f5;
-  padding: 1rem;
-  text-align: center;
-  color: #666;
-}
-```
-
-**src/index.css**
-```css
-* {
-  box-sizing: border-box;
-}
-
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen,
-    Ubuntu, Cantarell, 'Open Sans', 'Helvetica Neue', sans-serif;
-  background-color: #f0f2f5;
-  color: #333;
-}
-```
-
-ブラウザを確認すると、変更が即座に反映されているはずです（ホットリロード）。
-
----
-
-## Step 7: コンポーネントの分割
-
-Reactの強みはコンポーネントによる再利用可能なUI構築です。ヘッダーを別のコンポーネントに分割してみましょう。
-
-**src/components/Header.jsx** (新規作成)
-```jsx
-import './Header.css'
-
-function Header() {
-  return (
-    <header className="header">
-      <h1>TaskFlow</h1>
-      <p>シンプルなタスク管理アプリ</p>
-    </header>
-  )
-}
-
-export default Header
-```
-
-**src/components/Header.css** (新規作成)
-```css
-.header {
-  background-color: #1a1a2e;
-  color: white;
-  padding: 2rem;
-  text-align: center;
-}
-
-.header h1 {
-  margin: 0;
-  font-size: 2.5rem;
-}
-
-.header p {
-  margin: 0.5rem 0 0;
-  opacity: 0.8;
-}
-```
-
-先にcomponentsディレクトリを作成します：
+ブラウザで `http://localhost:5173` にアクセスして確認します。
 
 ```bash
-mkdir src/components
-```
+# 型チェック
+npm run typecheck
 
-**src/App.jsx** を更新
-```jsx
-import Header from './components/Header'
-import './App.css'
+# リント
+npm run lint
 
-function App() {
-  return (
-    <div className="app">
-      <Header />
-
-      <main className="main">
-        <section className="welcome">
-          <h2>ようこそ！</h2>
-          <p>TaskFlowは、プロジェクトとタスクを管理するためのアプリケーションです。</p>
-        </section>
-      </main>
-
-      <footer className="footer">
-        <p>&copy; 2024 TaskFlow</p>
-      </footer>
-    </div>
-  )
-}
-
-export default App
-```
-
-**src/App.css** から header関連のスタイルを削除
-```css
-.app {
-  min-height: 100vh;
-  display: flex;
-  flex-direction: column;
-}
-
-.main {
-  flex: 1;
-  padding: 2rem;
-  max-width: 800px;
-  margin: 0 auto;
-  width: 100%;
-}
-
-.welcome {
-  background: white;
-  border-radius: 8px;
-  padding: 2rem;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-}
-
-.welcome h2 {
-  margin-top: 0;
-  color: #1a1a2e;
-}
-
-.footer {
-  background-color: #f5f5f5;
-  padding: 1rem;
-  text-align: center;
-  color: #666;
-}
+# フォーマット
+npm run format
 ```
 
 ---
 
-## Step 8: Propsの基本
-
-コンポーネントに値を渡すには**props**を使います。
-
-**src/components/Header.jsx** を更新
-```jsx
-import './Header.css'
-
-function Header({ title, subtitle }) {
-  return (
-    <header className="header">
-      <h1>{title}</h1>
-      <p>{subtitle}</p>
-    </header>
-  )
-}
-
-export default Header
-```
-
-**src/App.jsx** を更新
-```jsx
-import Header from './components/Header'
-import './App.css'
-
-function App() {
-  return (
-    <div className="app">
-      <Header
-        title="TaskFlow"
-        subtitle="シンプルなタスク管理アプリ"
-      />
-
-      <main className="main">
-        <section className="welcome">
-          <h2>ようこそ！</h2>
-          <p>TaskFlowは、プロジェクトとタスクを管理するためのアプリケーションです。</p>
-        </section>
-      </main>
-
-      <footer className="footer">
-        <p>&copy; 2024 TaskFlow</p>
-      </footer>
-    </div>
-  )
-}
-
-export default App
-```
-
-これで、Headerコンポーネントは再利用可能になりました。異なるタイトルやサブタイトルを渡せば、違う表示にできます。
-
----
-
-## Step 9: Gitにコミット
+## Step 15: Git コミット
 
 ```bash
-cd ~/taskflow/taskflow-frontend
-git init
+cd ~/projects/taskflow/taskflow-frontend
 git add .
-git commit -m "Initial React project setup with Vite"
-```
-
----
-
-## ディレクトリ構成のベストプラクティス
-
-今後のプロジェクトを見据えて、以下のようなディレクトリ構成を推奨します：
-
-```
-src/
-├── components/        # 再利用可能なUIコンポーネント
-│   ├── Header/
-│   │   ├── Header.jsx
-│   │   └── Header.css
-│   └── Button/
-│       ├── Button.jsx
-│       └── Button.css
-├── pages/            # ページコンポーネント
-│   ├── Home.jsx
-│   └── Login.jsx
-├── hooks/            # カスタムフック
-├── contexts/         # Reactコンテキスト
-├── services/         # API呼び出し関数
-├── utils/            # ユーティリティ関数
-├── App.jsx
-├── App.css
-├── main.jsx
-└── index.css
+git commit -m "feat: initial React TypeScript setup with Vite"
 ```
 
 ---
 
 ## まとめ
 
-このレッスンでは以下を学びました：
+このレッスンでは以下を設定しました：
 
-- Viteを使ったReactプロジェクトの作成
-- プロジェクト構成の理解
-- JSXの基本構文とルール
-- コンポーネントの作成と分割
-- Propsを使ったデータの受け渡し
-
-次のレッスンでは、Rails APIとReactを接続します。
+- **Vite**: 高速なビルドと HMR
+- **TypeScript**: 厳格な型チェック設定
+- **ESLint + Prettier**: 一貫したコードスタイル
+- **Tailwind CSS**: ユーティリティファーストの CSS
+- **パスエイリアス**: `@/` によるクリーンなインポート
+- **環境変数の型安全管理**: Zod によるバリデーション
 
 ---
 
 ## チャレンジ課題
 
-1. `Footer`コンポーネントを別ファイルに分離してみましょう
+1. **ダークモードトグル**: テーマ切り替えを実装してください
 
-2. `Button`コンポーネントを作成し、propsで`text`と`onClick`を受け取れるようにしてみましょう
+2. **ローディングコンポーネント**: スピナーやスケルトンを作成してください
 
-3. 変数を使って、現在の年を動的に表示してみましょう（例：&copy; 2024 → &copy; {currentYear}）
+3. **エラーバウンダリ**: React Error Boundary を実装してください
 
 ---
 
 ## 次のレッスン
 
-[Lesson 4: Rails APIとReactの接続](./lesson-04.md)
+[Lesson 4: RESTful API 設計](./lesson-04.md)

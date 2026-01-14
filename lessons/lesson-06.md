@@ -1,833 +1,770 @@
-# Lesson 6: フロントエンド認証UI
+# Lesson 6: エンタープライズ認証
 
 ## このレッスンで学ぶこと
 
-- React Routerによるページ遷移
-- Context APIによるグローバル状態管理
-- ログイン・サインアップフォームの作成
-- JWTトークンの保存と管理
-- Protected Routeの実装
+- JWT RS256 による非対称暗号化認証
+- リフレッシュトークンによるセッション管理
+- トークンローテーションとリボケーション
+- OAuth 2.0 / OpenID Connect の概念
+- セキュアなパスワードポリシー
+
+## エンタープライズ認証の要件
+
+- **セキュリティ**: トークン漏洩時の影響を最小化
+- **スケーラビリティ**: ステートレスな認証
+- **ユーザビリティ**: シームレスなセッション継続
+- **監査可能性**: ログイン履歴の追跡
 
 ## 前提条件
 
-- Lesson 5が完了していること
-- Rails APIの認証エンドポイントが動作していること
+- Lesson 5 が完了していること
 
 ---
 
-## Step 1: 必要なパッケージのインストール
+## Step 1: RSA 鍵ペアの生成
+
+JWT の署名に RS256（RSA + SHA-256）を使用します。
 
 ```bash
-cd ~/taskflow/taskflow-frontend
-npm install react-router-dom
+cd ~/projects/taskflow/taskflow-api
+
+# 秘密鍵の生成
+openssl genrsa -out config/jwt/private.pem 2048
+
+# 公開鍵の抽出
+openssl rsa -in config/jwt/private.pem -pubout -out config/jwt/public.pem
+
+# ディレクトリ作成
+mkdir -p config/jwt
+```
+
+**.gitignore に追加:**
+```
+config/jwt/private.pem
 ```
 
 ---
 
-## Step 2: 認証サービスの作成
-
-APIとの認証通信を行うサービスを作成します。
-
-**src/services/authService.js** (新規作成)
-```javascript
-import api from './api';
-
-export const signup = async (userData) => {
-  const response = await api.post('/api/v1/auth/signup', { user: userData });
-  return response.data;
-};
-
-export const login = async (credentials) => {
-  const response = await api.post('/api/v1/auth/login', credentials);
-  return response.data;
-};
-
-export const getCurrentUser = async () => {
-  const response = await api.get('/api/v1/auth/me');
-  return response.data;
-};
-```
-
----
-
-## Step 3: 認証コンテキストの作成
-
-グローバルな認証状態を管理するContextを作成します。
-
-**src/contexts/AuthContext.jsx** (新規作成)
-```jsx
-import { createContext, useContext, useState, useEffect } from 'react';
-import { getCurrentUser } from '../services/authService';
-
-const AuthContext = createContext(null);
-
-export function AuthProvider({ children }) {
-  const [user, setUser] = useState(null);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    checkAuth();
-  }, []);
-
-  const checkAuth = async () => {
-    const token = localStorage.getItem('token');
-    if (!token) {
-      setLoading(false);
-      return;
-    }
-
-    try {
-      const data = await getCurrentUser();
-      setUser(data.user);
-    } catch (error) {
-      localStorage.removeItem('token');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const loginUser = (userData, token) => {
-    localStorage.setItem('token', token);
-    setUser(userData);
-  };
-
-  const logoutUser = () => {
-    localStorage.removeItem('token');
-    setUser(null);
-  };
-
-  const value = {
-    user,
-    loading,
-    isAuthenticated: !!user,
-    login: loginUser,
-    logout: logoutUser,
-  };
-
-  return (
-    <AuthContext.Provider value={value}>
-      {children}
-    </AuthContext.Provider>
-  );
-}
-
-export function useAuth() {
-  const context = useContext(AuthContext);
-  if (!context) {
-    throw new Error('useAuth must be used within an AuthProvider');
-  }
-  return context;
-}
-```
-
-ディレクトリを作成：
+## Step 2: User モデルの拡張
 
 ```bash
-mkdir src/contexts
+rails generate migration AddAuthFieldsToUsers \
+  role:integer \
+  password_changed_at:datetime \
+  failed_login_attempts:integer \
+  locked_at:datetime \
+  last_login_at:datetime \
+  last_login_ip:string
+```
+
+**db/migrate/xxxx_add_auth_fields_to_users.rb:**
+```ruby
+# frozen_string_literal: true
+
+class AddAuthFieldsToUsers < ActiveRecord::Migration[7.2]
+  def change
+    add_column :users, :role, :integer, default: 0, null: false
+    add_column :users, :password_changed_at, :datetime
+    add_column :users, :failed_login_attempts, :integer, default: 0, null: false
+    add_column :users, :locked_at, :datetime
+    add_column :users, :last_login_at, :datetime
+    add_column :users, :last_login_ip, :string
+
+    add_index :users, :role
+  end
+end
+```
+
+**app/models/user.rb:**
+```ruby
+# frozen_string_literal: true
+
+class User < ApplicationRecord
+  has_secure_password
+
+  has_many :refresh_tokens, dependent: :destroy
+  has_many :projects, dependent: :destroy
+
+  enum :role, { member: 0, admin: 1, super_admin: 2 }, prefix: true
+
+  validates :email, presence: true,
+                    uniqueness: { case_sensitive: false },
+                    format: { with: URI::MailTo::EMAIL_REGEXP }
+  validates :name, presence: true, length: { minimum: 2, maximum: 50 }
+  validates :password, length: { minimum: 8 },
+                       format: {
+                         with: /\A(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/,
+                         message: "must include uppercase, lowercase, and number"
+                       },
+                       if: -> { new_record? || password.present? }
+
+  before_save :downcase_email
+  before_create :set_password_changed_at
+
+  # アカウントロック
+  LOCK_AFTER_ATTEMPTS = 5
+  LOCK_DURATION = 30.minutes
+
+  def locked?
+    locked_at.present? && locked_at > LOCK_DURATION.ago
+  end
+
+  def lock!
+    update!(locked_at: Time.current)
+  end
+
+  def unlock!
+    update!(locked_at: nil, failed_login_attempts: 0)
+  end
+
+  def increment_failed_attempts!
+    increment!(:failed_login_attempts)
+    lock! if failed_login_attempts >= LOCK_AFTER_ATTEMPTS
+  end
+
+  def reset_failed_attempts!
+    update!(failed_login_attempts: 0, last_login_at: Time.current)
+  end
+
+  def password_expired?
+    password_changed_at.present? && password_changed_at < 90.days.ago
+  end
+
+  private
+
+  def downcase_email
+    self.email = email.downcase
+  end
+
+  def set_password_changed_at
+    self.password_changed_at = Time.current
+  end
+end
 ```
 
 ---
 
-## Step 4: ログインページの作成
-
-**src/pages/Login.jsx** (新規作成)
-```jsx
-import { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
-import { login } from '../services/authService';
-import './Auth.css';
-
-function Login() {
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
-
-  const { login: loginUser } = useAuth();
-  const navigate = useNavigate();
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    setError('');
-    setLoading(true);
-
-    try {
-      const data = await login({ email, password });
-      loginUser(data.user, data.token);
-      navigate('/');
-    } catch (err) {
-      setError(err.response?.data?.error || 'ログインに失敗しました');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <div className="auth-container">
-      <div className="auth-card">
-        <h1>ログイン</h1>
-
-        {error && <div className="error-message">{error}</div>}
-
-        <form onSubmit={handleSubmit}>
-          <div className="form-group">
-            <label htmlFor="email">メールアドレス</label>
-            <input
-              type="email"
-              id="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              required
-              disabled={loading}
-            />
-          </div>
-
-          <div className="form-group">
-            <label htmlFor="password">パスワード</label>
-            <input
-              type="password"
-              id="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-              disabled={loading}
-            />
-          </div>
-
-          <button type="submit" className="btn btn-primary" disabled={loading}>
-            {loading ? 'ログイン中...' : 'ログイン'}
-          </button>
-        </form>
-
-        <p className="auth-link">
-          アカウントをお持ちでない方は <Link to="/signup">新規登録</Link>
-        </p>
-      </div>
-    </div>
-  );
-}
-
-export default Login;
-```
-
-ディレクトリを作成：
+## Step 3: RefreshToken モデル
 
 ```bash
-mkdir src/pages
+rails generate model RefreshToken \
+  user:references \
+  token:string:uniq \
+  expires_at:datetime \
+  revoked_at:datetime \
+  user_agent:string \
+  ip_address:string
+```
+
+**app/models/refresh_token.rb:**
+```ruby
+# frozen_string_literal: true
+
+class RefreshToken < ApplicationRecord
+  belongs_to :user
+
+  validates :token, presence: true, uniqueness: true
+  validates :expires_at, presence: true
+
+  before_validation :generate_token, on: :create
+
+  scope :active, -> { where(revoked_at: nil).where("expires_at > ?", Time.current) }
+  scope :expired, -> { where("expires_at <= ?", Time.current) }
+
+  EXPIRATION_PERIOD = 30.days
+
+  def active?
+    revoked_at.nil? && expires_at > Time.current
+  end
+
+  def revoke!
+    update!(revoked_at: Time.current)
+  end
+
+  def self.cleanup_expired
+    expired.delete_all
+  end
+
+  private
+
+  def generate_token
+    self.token = SecureRandom.urlsafe_base64(32)
+    self.expires_at = EXPIRATION_PERIOD.from_now
+  end
+end
 ```
 
 ---
 
-## Step 5: サインアップページの作成
+## Step 4: JWT サービス（RS256）
 
-**src/pages/Signup.jsx** (新規作成)
-```jsx
-import { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
-import { signup } from '../services/authService';
-import './Auth.css';
+**app/services/jwt_service.rb:**
+```ruby
+# frozen_string_literal: true
 
-function Signup() {
-  const [formData, setFormData] = useState({
-    name: '',
-    email: '',
-    password: '',
-    password_confirmation: '',
-  });
-  const [errors, setErrors] = useState([]);
-  const [loading, setLoading] = useState(false);
+class JwtService
+  ALGORITHM = "RS256"
+  ACCESS_TOKEN_EXPIRY = 15.minutes
+  ISSUER = "taskflow-api"
+  AUDIENCE = "taskflow-frontend"
 
-  const { login: loginUser } = useAuth();
-  const navigate = useNavigate();
+  class << self
+    def encode(payload)
+      payload = payload.merge(
+        iss: ISSUER,
+        aud: AUDIENCE,
+        iat: Time.current.to_i,
+        exp: ACCESS_TOKEN_EXPIRY.from_now.to_i,
+        jti: SecureRandom.uuid
+      )
 
-  const handleChange = (e) => {
-    const { name, value } = e.target;
-    setFormData((prev) => ({
-      ...prev,
-      [name]: value,
-    }));
-  };
+      JWT.encode(payload, private_key, ALGORITHM)
+    end
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    setErrors([]);
-    setLoading(true);
+    def decode(token)
+      decoded = JWT.decode(
+        token,
+        public_key,
+        true,
+        {
+          algorithm: ALGORITHM,
+          iss: ISSUER,
+          aud: AUDIENCE,
+          verify_iss: true,
+          verify_aud: true
+        }
+      )
 
-    try {
-      const data = await signup(formData);
-      loginUser(data.user, data.token);
-      navigate('/');
-    } catch (err) {
-      setErrors(err.response?.data?.errors || ['登録に失敗しました']);
-    } finally {
-      setLoading(false);
-    }
-  };
+      HashWithIndifferentAccess.new(decoded.first)
+    rescue JWT::ExpiredSignature
+      raise Errors::UnauthorizedError.new("Token has expired")
+    rescue JWT::InvalidIssuerError, JWT::InvalidAudError
+      raise Errors::UnauthorizedError.new("Invalid token")
+    rescue JWT::DecodeError => e
+      Rails.logger.warn("JWT decode error: #{e.message}")
+      raise Errors::UnauthorizedError.new("Invalid token")
+    end
 
-  return (
-    <div className="auth-container">
-      <div className="auth-card">
-        <h1>新規登録</h1>
+    def verify_without_expiry(token)
+      decoded = JWT.decode(
+        token,
+        public_key,
+        true,
+        {
+          algorithm: ALGORITHM,
+          verify_exp: false
+        }
+      )
 
-        {errors.length > 0 && (
-          <div className="error-message">
-            <ul>
-              {errors.map((error, index) => (
-                <li key={index}>{error}</li>
-              ))}
-            </ul>
-          </div>
-        )}
+      HashWithIndifferentAccess.new(decoded.first)
+    rescue JWT::DecodeError
+      nil
+    end
 
-        <form onSubmit={handleSubmit}>
-          <div className="form-group">
-            <label htmlFor="name">名前</label>
-            <input
-              type="text"
-              id="name"
-              name="name"
-              value={formData.name}
-              onChange={handleChange}
-              required
-              disabled={loading}
-            />
-          </div>
+    private
 
-          <div className="form-group">
-            <label htmlFor="email">メールアドレス</label>
-            <input
-              type="email"
-              id="email"
-              name="email"
-              value={formData.email}
-              onChange={handleChange}
-              required
-              disabled={loading}
-            />
-          </div>
+    def private_key
+      @private_key ||= begin
+        key_content = ENV.fetch("JWT_PRIVATE_KEY") do
+          File.read(Rails.root.join("config/jwt/private.pem"))
+        end
+        OpenSSL::PKey::RSA.new(key_content)
+      end
+    end
 
-          <div className="form-group">
-            <label htmlFor="password">パスワード（6文字以上）</label>
-            <input
-              type="password"
-              id="password"
-              name="password"
-              value={formData.password}
-              onChange={handleChange}
-              required
-              minLength={6}
-              disabled={loading}
-            />
-          </div>
-
-          <div className="form-group">
-            <label htmlFor="password_confirmation">パスワード（確認）</label>
-            <input
-              type="password"
-              id="password_confirmation"
-              name="password_confirmation"
-              value={formData.password_confirmation}
-              onChange={handleChange}
-              required
-              disabled={loading}
-            />
-          </div>
-
-          <button type="submit" className="btn btn-primary" disabled={loading}>
-            {loading ? '登録中...' : '登録する'}
-          </button>
-        </form>
-
-        <p className="auth-link">
-          すでにアカウントをお持ちの方は <Link to="/login">ログイン</Link>
-        </p>
-      </div>
-    </div>
-  );
-}
-
-export default Signup;
+    def public_key
+      @public_key ||= begin
+        key_content = ENV.fetch("JWT_PUBLIC_KEY") do
+          File.read(Rails.root.join("config/jwt/public.pem"))
+        end
+        OpenSSL::PKey::RSA.new(key_content)
+      end
+    end
+  end
+end
 ```
 
 ---
 
-## Step 6: 認証ページのスタイル
+## Step 5: 認証サービス
 
-**src/pages/Auth.css** (新規作成)
-```css
-.auth-container {
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background-color: #f0f2f5;
-  padding: 1rem;
-}
+**app/services/auth/login_service.rb:**
+```ruby
+# frozen_string_literal: true
 
-.auth-card {
-  background: white;
-  padding: 2rem;
-  border-radius: 8px;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
-  width: 100%;
-  max-width: 400px;
-}
+module Auth
+  class LoginService < BaseService
+    def initialize(email:, password:, ip_address:, user_agent:)
+      @email = email.to_s.downcase
+      @password = password
+      @ip_address = ip_address
+      @user_agent = user_agent
+    end
 
-.auth-card h1 {
-  margin: 0 0 1.5rem;
-  text-align: center;
-  color: #1a1a2e;
-}
+    def call
+      user = find_user
+      validate_user!(user)
+      authenticate_user!(user)
 
-.form-group {
-  margin-bottom: 1rem;
-}
+      tokens = generate_tokens(user)
+      record_login(user)
 
-.form-group label {
-  display: block;
-  margin-bottom: 0.5rem;
-  font-weight: 500;
-  color: #333;
-}
+      success(
+        user: user,
+        access_token: tokens[:access_token],
+        refresh_token: tokens[:refresh_token]
+      )
+    rescue Errors::ApplicationError => e
+      failure(e)
+    end
 
-.form-group input {
-  width: 100%;
-  padding: 0.75rem;
-  border: 1px solid #ddd;
-  border-radius: 4px;
-  font-size: 1rem;
-}
+    private
 
-.form-group input:focus {
-  outline: none;
-  border-color: #1a1a2e;
-  box-shadow: 0 0 0 2px rgba(26, 26, 46, 0.1);
-}
+    def find_user
+      User.find_by(email: @email)
+    end
 
-.form-group input:disabled {
-  background-color: #f5f5f5;
-  cursor: not-allowed;
-}
+    def validate_user!(user)
+      raise Errors::UnauthorizedError.new("Invalid credentials") unless user
+      raise Errors::UnauthorizedError.new("Account is locked") if user.locked?
+    end
 
-.btn {
-  width: 100%;
-  padding: 0.75rem;
-  border: none;
-  border-radius: 4px;
-  font-size: 1rem;
-  cursor: pointer;
-  margin-top: 1rem;
-}
+    def authenticate_user!(user)
+      unless user.authenticate(@password)
+        user.increment_failed_attempts!
+        raise Errors::UnauthorizedError.new("Invalid credentials")
+      end
+    end
 
-.btn-primary {
-  background-color: #1a1a2e;
-  color: white;
-}
+    def generate_tokens(user)
+      access_token = JwtService.encode(
+        user_id: user.id,
+        role: user.role
+      )
 
-.btn-primary:hover:not(:disabled) {
-  background-color: #2d2d4a;
-}
+      refresh_token = user.refresh_tokens.create!(
+        ip_address: @ip_address,
+        user_agent: @user_agent
+      )
 
-.btn-primary:disabled {
-  background-color: #999;
-  cursor: not-allowed;
-}
+      {
+        access_token: access_token,
+        refresh_token: refresh_token.token
+      }
+    end
 
-.error-message {
-  background-color: #fee;
-  border: 1px solid #fcc;
-  color: #c00;
-  padding: 0.75rem;
-  border-radius: 4px;
-  margin-bottom: 1rem;
-}
+    def record_login(user)
+      user.reset_failed_attempts!
+      user.update!(last_login_ip: @ip_address)
+    end
+  end
+end
+```
 
-.error-message ul {
-  margin: 0;
-  padding-left: 1.25rem;
-}
+**app/services/auth/refresh_token_service.rb:**
+```ruby
+# frozen_string_literal: true
 
-.auth-link {
-  text-align: center;
-  margin-top: 1rem;
-  color: #666;
-}
+module Auth
+  class RefreshTokenService < BaseService
+    def initialize(refresh_token:, ip_address:, user_agent:)
+      @refresh_token = refresh_token
+      @ip_address = ip_address
+      @user_agent = user_agent
+    end
 
-.auth-link a {
-  color: #1a1a2e;
-  font-weight: 500;
-}
+    def call
+      token = find_token
+      validate_token!(token)
+
+      # トークンローテーション（古いトークンを無効化し、新しいトークンを発行）
+      new_tokens = rotate_tokens(token)
+
+      success(
+        access_token: new_tokens[:access_token],
+        refresh_token: new_tokens[:refresh_token]
+      )
+    rescue Errors::ApplicationError => e
+      failure(e)
+    end
+
+    private
+
+    def find_token
+      RefreshToken.includes(:user).find_by(token: @refresh_token)
+    end
+
+    def validate_token!(token)
+      raise Errors::UnauthorizedError.new("Invalid refresh token") unless token
+      raise Errors::UnauthorizedError.new("Refresh token expired") unless token.active?
+    end
+
+    def rotate_tokens(old_token)
+      user = old_token.user
+
+      transaction do
+        # 古いトークンを無効化
+        old_token.revoke!
+
+        # 新しいアクセストークンを生成
+        access_token = JwtService.encode(
+          user_id: user.id,
+          role: user.role
+        )
+
+        # 新しいリフレッシュトークンを生成
+        new_refresh_token = user.refresh_tokens.create!(
+          ip_address: @ip_address,
+          user_agent: @user_agent
+        )
+
+        {
+          access_token: access_token,
+          refresh_token: new_refresh_token.token
+        }
+      end
+    end
+  end
+end
+```
+
+**app/services/auth/logout_service.rb:**
+```ruby
+# frozen_string_literal: true
+
+module Auth
+  class LogoutService < BaseService
+    def initialize(user:, refresh_token: nil, all_sessions: false)
+      @user = user
+      @refresh_token = refresh_token
+      @all_sessions = all_sessions
+    end
+
+    def call
+      if @all_sessions
+        revoke_all_tokens
+      else
+        revoke_current_token
+      end
+
+      success
+    rescue Errors::ApplicationError => e
+      failure(e)
+    end
+
+    private
+
+    def revoke_all_tokens
+      @user.refresh_tokens.active.update_all(revoked_at: Time.current)
+    end
+
+    def revoke_current_token
+      return unless @refresh_token
+
+      token = @user.refresh_tokens.find_by(token: @refresh_token)
+      token&.revoke!
+    end
+  end
+end
 ```
 
 ---
 
-## Step 7: ホームページの更新
+## Step 6: 認証コントローラー
 
-**src/pages/Home.jsx** (新規作成)
-```jsx
-import { useAuth } from '../contexts/AuthContext';
-import './Home.css';
+**app/controllers/api/v1/auth/sessions_controller.rb:**
+```ruby
+# frozen_string_literal: true
 
-function Home() {
-  const { user, isAuthenticated, logout } = useAuth();
+module Api
+  module V1
+    module Auth
+      class SessionsController < BaseController
+        def create
+          result = ::Auth::LoginService.call(
+            email: params[:email],
+            password: params[:password],
+            ip_address: request.remote_ip,
+            user_agent: request.user_agent
+          )
 
-  return (
-    <div className="home">
-      <section className="welcome-section">
-        {isAuthenticated ? (
-          <>
-            <h2>ようこそ、{user.name}さん！</h2>
-            <p>TaskFlowでプロジェクトとタスクを管理しましょう。</p>
-            <button onClick={logout} className="btn btn-secondary">
-              ログアウト
-            </button>
-          </>
-        ) : (
-          <>
-            <h2>TaskFlowへようこそ！</h2>
-            <p>タスク管理を始めるには、ログインまたは新規登録してください。</p>
-          </>
-        )}
-      </section>
-    </div>
-  );
-}
+          if result.success?
+            render json: {
+              data: {
+                user: UserSerializer.render_as_hash(result.data[:user]),
+                access_token: result.data[:access_token],
+                refresh_token: result.data[:refresh_token],
+                expires_in: JwtService::ACCESS_TOKEN_EXPIRY.to_i
+              }
+            }
+          else
+            raise result.error
+          end
+        end
 
-export default Home;
+        def refresh
+          result = ::Auth::RefreshTokenService.call(
+            refresh_token: params[:refresh_token],
+            ip_address: request.remote_ip,
+            user_agent: request.user_agent
+          )
+
+          if result.success?
+            render json: {
+              data: {
+                access_token: result.data[:access_token],
+                refresh_token: result.data[:refresh_token],
+                expires_in: JwtService::ACCESS_TOKEN_EXPIRY.to_i
+              }
+            }
+          else
+            raise result.error
+          end
+        end
+
+        def destroy
+          authenticate!
+
+          ::Auth::LogoutService.call(
+            user: current_user,
+            refresh_token: params[:refresh_token],
+            all_sessions: params[:all_sessions] == "true"
+          )
+
+          render_no_content
+        end
+      end
+    end
+  end
+end
 ```
 
-**src/pages/Home.css** (新規作成)
-```css
-.home {
-  padding: 2rem;
-  max-width: 800px;
-  margin: 0 auto;
-}
+**app/controllers/api/v1/auth/registrations_controller.rb:**
+```ruby
+# frozen_string_literal: true
 
-.welcome-section {
-  background: white;
-  border-radius: 8px;
-  padding: 2rem;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-  text-align: center;
-}
+module Api
+  module V1
+    module Auth
+      class RegistrationsController < BaseController
+        def create
+          result = ::Auth::SignupService.call(
+            params: signup_params,
+            ip_address: request.remote_ip,
+            user_agent: request.user_agent
+          )
 
-.welcome-section h2 {
-  margin-top: 0;
-  color: #1a1a2e;
-}
+          if result.success?
+            render json: {
+              data: {
+                user: UserSerializer.render_as_hash(result.data[:user]),
+                access_token: result.data[:access_token],
+                refresh_token: result.data[:refresh_token],
+                expires_in: JwtService::ACCESS_TOKEN_EXPIRY.to_i
+              }
+            }, status: :created
+          else
+            raise result.error
+          end
+        end
 
-.btn-secondary {
-  background-color: #6c757d;
-  color: white;
-  padding: 0.5rem 1rem;
-  border: none;
-  border-radius: 4px;
-  cursor: pointer;
-  margin-top: 1rem;
-}
+        private
 
-.btn-secondary:hover {
-  background-color: #5a6268;
-}
-```
-
----
-
-## Step 8: Protected Route の実装
-
-認証が必要なページを保護するコンポーネントを作成します。
-
-**src/components/ProtectedRoute.jsx** (新規作成)
-```jsx
-import { Navigate, useLocation } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
-
-function ProtectedRoute({ children }) {
-  const { isAuthenticated, loading } = useAuth();
-  const location = useLocation();
-
-  if (loading) {
-    return (
-      <div className="loading-container">
-        <p>読み込み中...</p>
-      </div>
-    );
-  }
-
-  if (!isAuthenticated) {
-    return <Navigate to="/login" state={{ from: location }} replace />;
-  }
-
-  return children;
-}
-
-export default ProtectedRoute;
-```
-
----
-
-## Step 9: ヘッダーの更新
-
-**src/components/Header.jsx** を更新
-```jsx
-import { Link } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
-import './Header.css';
-
-function Header({ title, subtitle }) {
-  const { isAuthenticated, user, logout } = useAuth();
-
-  return (
-    <header className="header">
-      <div className="header-content">
-        <div className="header-title">
-          <Link to="/">
-            <h1>{title}</h1>
-          </Link>
-          <p>{subtitle}</p>
-        </div>
-
-        <nav className="header-nav">
-          {isAuthenticated ? (
-            <>
-              <span className="user-name">{user.name}</span>
-              <button onClick={logout} className="nav-btn">
-                ログアウト
-              </button>
-            </>
-          ) : (
-            <>
-              <Link to="/login" className="nav-link">
-                ログイン
-              </Link>
-              <Link to="/signup" className="nav-btn">
-                新規登録
-              </Link>
-            </>
-          )}
-        </nav>
-      </div>
-    </header>
-  );
-}
-
-export default Header;
-```
-
-**src/components/Header.css** を更新
-```css
-.header {
-  background-color: #1a1a2e;
-  color: white;
-  padding: 1rem 2rem;
-}
-
-.header-content {
-  max-width: 1200px;
-  margin: 0 auto;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.header-title h1 {
-  margin: 0;
-  font-size: 1.5rem;
-}
-
-.header-title a {
-  color: white;
-  text-decoration: none;
-}
-
-.header-title p {
-  margin: 0.25rem 0 0;
-  font-size: 0.875rem;
-  opacity: 0.8;
-}
-
-.header-nav {
-  display: flex;
-  align-items: center;
-  gap: 1rem;
-}
-
-.nav-link {
-  color: white;
-  text-decoration: none;
-}
-
-.nav-link:hover {
-  text-decoration: underline;
-}
-
-.nav-btn {
-  background-color: white;
-  color: #1a1a2e;
-  padding: 0.5rem 1rem;
-  border: none;
-  border-radius: 4px;
-  text-decoration: none;
-  cursor: pointer;
-  font-size: 0.875rem;
-}
-
-.nav-btn:hover {
-  background-color: #f0f0f0;
-}
-
-.user-name {
-  font-size: 0.875rem;
-}
+        def signup_params
+          params.require(:user).permit(:email, :password, :password_confirmation, :name)
+        end
+      end
+    end
+  end
+end
 ```
 
 ---
 
-## Step 10: Appの更新とルーティング設定
+## Step 7: 認証 Concern
 
-**src/App.jsx** を更新
-```jsx
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
-import { AuthProvider } from './contexts/AuthContext';
-import Header from './components/Header';
-import Home from './pages/Home';
-import Login from './pages/Login';
-import Signup from './pages/Signup';
-import ProtectedRoute from './components/ProtectedRoute';
-import './App.css';
+**app/controllers/concerns/authentication.rb:**
+```ruby
+# frozen_string_literal: true
 
-function App() {
-  return (
-    <BrowserRouter>
-      <AuthProvider>
-        <div className="app">
-          <Header
-            title="TaskFlow"
-            subtitle="シンプルなタスク管理アプリ"
-          />
-          <main className="main">
-            <Routes>
-              <Route path="/" element={<Home />} />
-              <Route path="/login" element={<Login />} />
-              <Route path="/signup" element={<Signup />} />
-              {/* 認証が必要なルートの例 */}
-              <Route
-                path="/dashboard"
-                element={
-                  <ProtectedRoute>
-                    <div>ダッシュボード（次のレッスンで実装）</div>
-                  </ProtectedRoute>
-                }
-              />
-            </Routes>
-          </main>
-          <footer className="footer">
-            <p>&copy; 2024 TaskFlow</p>
-          </footer>
-        </div>
-      </AuthProvider>
-    </BrowserRouter>
-  );
-}
+module Authentication
+  extend ActiveSupport::Concern
 
-export default App;
-```
+  included do
+    attr_reader :current_user
+  end
 
-**src/App.css** を更新
-```css
-.app {
-  min-height: 100vh;
-  display: flex;
-  flex-direction: column;
-}
+  def authenticate!
+    token = extract_token
+    raise Errors::UnauthorizedError.new("Missing token") unless token
 
-.main {
-  flex: 1;
-  background-color: #f0f2f5;
-}
+    payload = JwtService.decode(token)
+    @current_user = User.find(payload[:user_id])
 
-.footer {
-  background-color: #f5f5f5;
-  padding: 1rem;
-  text-align: center;
-  color: #666;
-}
+    check_password_change_required!
+  rescue ActiveRecord::RecordNotFound
+    raise Errors::UnauthorizedError.new("User not found")
+  end
 
-.loading-container {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  min-height: 200px;
-}
+  def authenticate_if_present
+    token = extract_token
+    return unless token
+
+    begin
+      payload = JwtService.decode(token)
+      @current_user = User.find_by(id: payload[:user_id])
+    rescue Errors::UnauthorizedError
+      # トークンが無効でも続行
+      nil
+    end
+  end
+
+  private
+
+  def extract_token
+    header = request.headers["Authorization"]
+    return nil unless header
+
+    scheme, token = header.split
+    return nil unless scheme&.downcase == "bearer"
+
+    token
+  end
+
+  def check_password_change_required!
+    return unless current_user.password_expired?
+
+    raise Errors::ForbiddenError.new("Password change required")
+  end
+end
 ```
 
 ---
 
-## Step 11: 動作確認
+## Step 8: OAuth 2.0 概念（参考）
 
-両方のサーバーを起動：
+エンタープライズでは OAuth 2.0 / OIDC も検討します：
 
-**ターミナル1（Rails）:**
-```bash
-cd ~/taskflow/taskflow-api
-rails s
 ```
-
-**ターミナル2（React）:**
-```bash
-cd ~/taskflow/taskflow-frontend
-npm run dev
+┌──────────────────────────────────────────────────────────────┐
+│                     OAuth 2.0 フロー                          │
+├──────────────────────────────────────────────────────────────┤
+│                                                              │
+│  1. Authorization Code Grant（推奨）                          │
+│     - Webアプリケーション向け                                  │
+│     - コードを交換してトークンを取得                           │
+│                                                              │
+│  2. PKCE（Proof Key for Code Exchange）                      │
+│     - SPA/モバイル向け                                        │
+│     - Code Verifier/Challengeを使用                          │
+│                                                              │
+│  3. Client Credentials Grant                                  │
+│     - サーバー間通信向け                                       │
+│     - ユーザーなしでAPIアクセス                                │
+│                                                              │
+└──────────────────────────────────────────────────────────────┘
 ```
-
-### 確認手順
-
-1. `http://localhost:5173` にアクセス
-2. ヘッダーの「新規登録」をクリック
-3. フォームに入力して登録
-4. 自動的にログイン状態になることを確認
-5. ヘッダーに名前が表示されることを確認
-6. 「ログアウト」をクリックしてログアウト
-7. 「ログイン」からログインできることを確認
 
 ---
 
-## Step 12: Gitにコミット
+## Step 9: テスト
 
-```bash
-cd ~/taskflow/taskflow-frontend
-git add .
-git commit -m "Add authentication UI with React Router and Context"
+**spec/services/auth/login_service_spec.rb:**
+```ruby
+# frozen_string_literal: true
+
+require "rails_helper"
+
+RSpec.describe Auth::LoginService do
+  let(:user) { create(:user, password: "Password123") }
+  let(:ip_address) { "127.0.0.1" }
+  let(:user_agent) { "TestAgent" }
+
+  describe "#call" do
+    context "正しい認証情報の場合" do
+      it "成功し、トークンを返す" do
+        result = described_class.call(
+          email: user.email,
+          password: "Password123",
+          ip_address: ip_address,
+          user_agent: user_agent
+        )
+
+        expect(result).to be_success
+        expect(result.data[:access_token]).to be_present
+        expect(result.data[:refresh_token]).to be_present
+        expect(result.data[:user]).to eq(user)
+      end
+    end
+
+    context "間違ったパスワードの場合" do
+      it "失敗を返す" do
+        result = described_class.call(
+          email: user.email,
+          password: "wrong",
+          ip_address: ip_address,
+          user_agent: user_agent
+        )
+
+        expect(result).to be_failure
+        expect(result.error).to be_a(Errors::UnauthorizedError)
+      end
+
+      it "失敗回数をインクリメントする" do
+        expect {
+          described_class.call(
+            email: user.email,
+            password: "wrong",
+            ip_address: ip_address,
+            user_agent: user_agent
+          )
+        }.to change { user.reload.failed_login_attempts }.by(1)
+      end
+    end
+
+    context "アカウントがロックされている場合" do
+      before { user.lock! }
+
+      it "失敗を返す" do
+        result = described_class.call(
+          email: user.email,
+          password: "Password123",
+          ip_address: ip_address,
+          user_agent: user_agent
+        )
+
+        expect(result).to be_failure
+        expect(result.error.message).to include("locked")
+      end
+    end
+  end
+end
 ```
 
 ---
 
 ## まとめ
 
-このレッスンでは以下を学びました：
+このレッスンでは以下を実装しました：
 
-- React Routerによるページ遷移の実装
-- Context APIによるグローバル状態管理
-- ログイン・サインアップフォームの作成
-- JWTトークンのlocalStorage保存と管理
-- Protected Routeによるルート保護
-
-これで認証機能が完成しました！次のレッスンでは、プロジェクト機能（CRUD）を実装します。
+- **RS256 JWT**: 非対称暗号化による安全なトークン
+- **リフレッシュトークン**: セッション継続とローテーション
+- **アカウントロック**: ブルートフォース攻撃対策
+- **パスワードポリシー**: 強力なパスワード要件
+- **監査ログ**: ログイン履歴の記録
 
 ---
 
 ## チャレンジ課題
 
-1. ログイン後に元のページにリダイレクトする機能を実装してみましょう（`location.state.from`を使用）
+1. **2要素認証**: TOTP（Google Authenticator）を実装してください
 
-2. 「パスワードを忘れた方」リンクを追加してみましょう（UIのみでOK）
+2. **パスワードリセット**: メールによるパスワードリセット機能を追加してください
 
-3. フォームのバリデーションをリアルタイムで表示してみましょう（入力中にエラーを表示）
+3. **セッション管理UI**: ユーザーがアクティブなセッション一覧を確認・無効化できる機能を作成してください
 
 ---
 
 ## 次のレッスン
 
-[Lesson 7: プロジェクト機能（CRUD基礎）](./lesson-07.md)
+[Lesson 7: 認可システム（RBAC）](./lesson-07.md)

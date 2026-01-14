@@ -1,1137 +1,1032 @@
-# Lesson 8: タスク機能（リレーションシップ）
+# Lesson 8: フロントエンド認証・認可
 
 ## このレッスンで学ぶこと
 
-- Taskモデルの作成とリレーションシップ
-- ネストしたルーティング
-- enumによるステータス管理
-- 親子関係のあるデータの扱い方
-- 締め切り日の管理
+- TanStack Query によるサーバー状態管理
+- Zustand による認証状態管理
+- アクセストークン・リフレッシュトークンの管理
+- 認可に基づくUIの出し分け
+- Protected Routes の実装
+
+## なぜこのアーキテクチャなのか
+
+- **TanStack Query**: サーバー状態のキャッシュ、再フェッチ、楽観的更新
+- **Zustand**: 軽量でシンプルなクライアント状態管理
+- **分離**: サーバー状態とクライアント状態を明確に分離
 
 ## 前提条件
 
-- Lesson 7が完了していること
-- プロジェクト機能が正常に動作していること
+- Lesson 7 が完了していること
 
 ---
 
-## Step 1: リレーションシップの設計
+## Step 1: 認証ストアの実装
 
-タスクはプロジェクトに属します：
+**src/stores/authStore.ts:**
+```typescript
+import { create } from 'zustand';
+import { persist, createJSONStorage } from 'zustand/middleware';
 
+interface User {
+  id: number;
+  email: string;
+  name: string;
+  role: 'viewer' | 'member' | 'admin' | 'owner';
+}
+
+interface AuthTokens {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
+}
+
+interface AuthState {
+  user: User | null;
+  tokens: AuthTokens | null;
+  isAuthenticated: boolean;
+  isLoading: boolean;
+
+  // Actions
+  setAuth: (user: User, tokens: AuthTokens) => void;
+  setTokens: (tokens: AuthTokens) => void;
+  setLoading: (loading: boolean) => void;
+  logout: () => void;
+
+  // Computed
+  isTokenExpired: () => boolean;
+  hasRole: (role: string) => boolean;
+  canPerform: (action: string, resource?: string) => boolean;
+}
+
+export const useAuthStore = create<AuthState>()(
+  persist(
+    (set, get) => ({
+      user: null,
+      tokens: null,
+      isAuthenticated: false,
+      isLoading: true,
+
+      setAuth: (user, tokens) => set({
+        user,
+        tokens,
+        isAuthenticated: true,
+        isLoading: false,
+      }),
+
+      setTokens: (tokens) => set({ tokens }),
+
+      setLoading: (isLoading) => set({ isLoading }),
+
+      logout: () => set({
+        user: null,
+        tokens: null,
+        isAuthenticated: false,
+        isLoading: false,
+      }),
+
+      isTokenExpired: () => {
+        const { tokens } = get();
+        if (!tokens) return true;
+        // 5分のバッファを持たせる
+        return Date.now() >= tokens.expiresAt - 5 * 60 * 1000;
+      },
+
+      hasRole: (role) => {
+        const { user } = get();
+        if (!user) return false;
+
+        const roleHierarchy = ['viewer', 'member', 'admin', 'owner'];
+        const userRoleIndex = roleHierarchy.indexOf(user.role);
+        const requiredRoleIndex = roleHierarchy.indexOf(role);
+
+        return userRoleIndex >= requiredRoleIndex;
+      },
+
+      canPerform: (action, resource) => {
+        const { user, hasRole } = get();
+        if (!user) return false;
+
+        // 権限マトリックスに基づく判定
+        const permissions: Record<string, string> = {
+          'create:project': 'member',
+          'update:project': 'member',
+          'delete:project': 'member',
+          'invite:member': 'admin',
+          'manage:organization': 'owner',
+        };
+
+        const key = resource ? `${action}:${resource}` : action;
+        const requiredRole = permissions[key];
+
+        return requiredRole ? hasRole(requiredRole) : false;
+      },
+    }),
+    {
+      name: 'auth-storage',
+      storage: createJSONStorage(() => localStorage),
+      partialize: (state) => ({
+        user: state.user,
+        tokens: state.tokens,
+        isAuthenticated: state.isAuthenticated,
+      }),
+    }
+  )
+);
 ```
-User
-  └── Project (has_many)
-        └── Task (has_many)
-```
-
-1つのプロジェクトに複数のタスクが含まれる、一対多の関係です。
 
 ---
 
-## Step 2: Taskモデルの作成（Rails側）
+## Step 2: API クライアントの設定
 
-```bash
-cd ~/taskflow/taskflow-api
-rails generate model Task title:string description:text status:integer due_date:date project:references
-```
+**src/lib/api/client.ts:**
+```typescript
+import ky, { type Options, type KyInstance } from 'ky';
+import { useAuthStore } from '@/stores/authStore';
 
-**db/migrate/xxxx_create_tasks.rb** を編集：
+const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
-```ruby
-class CreateTasks < ActiveRecord::Migration[7.1]
-  def change
-    create_table :tasks do |t|
-      t.string :title, null: false
-      t.text :description
-      t.integer :status, default: 0, null: false
-      t.date :due_date
-      t.references :project, null: false, foreign_key: true
+// リフレッシュ中のプロミスを保持
+let refreshPromise: Promise<boolean> | null = null;
 
-      t.timestamps
-    end
+async function refreshAccessToken(): Promise<boolean> {
+  const { tokens, setTokens, logout } = useAuthStore.getState();
 
-    add_index :tasks, [:project_id, :status]
-  end
-end
-```
-
-マイグレーション実行：
-
-```bash
-rails db:migrate
-```
-
----
-
-## Step 3: モデルの設定
-
-**app/models/task.rb**
-```ruby
-class Task < ApplicationRecord
-  belongs_to :project
-
-  enum status: {
-    pending: 0,    # 未着手
-    in_progress: 1, # 進行中
-    completed: 2   # 完了
+  if (!tokens?.refreshToken) {
+    logout();
+    return false;
   }
 
-  validates :title, presence: true, length: { maximum: 200 }
-  validates :description, length: { maximum: 1000 }
-  validates :status, presence: true
+  try {
+    const response = await ky.post(`${API_BASE_URL}/api/v1/auth/refresh`, {
+      json: { refresh_token: tokens.refreshToken },
+    }).json<{
+      access_token: string;
+      refresh_token: string;
+      expires_in: number;
+    }>();
 
-  scope :ordered, -> { order(due_date: :asc, created_at: :desc) }
-end
-```
+    setTokens({
+      accessToken: response.access_token,
+      refreshToken: response.refresh_token,
+      expiresAt: Date.now() + response.expires_in * 1000,
+    });
 
-**app/models/project.rb** にアソシエーションを追加：
-
-```ruby
-class Project < ApplicationRecord
-  belongs_to :user
-  has_many :tasks, dependent: :destroy  # 追加
-
-  validates :name, presence: true, length: { maximum: 100 }
-  validates :description, length: { maximum: 500 }
-end
-```
-
-### enumの説明
-
-`enum`はRailsの機能で、整数値を名前付きの定数として扱えます：
-
-```ruby
-task = Task.new(status: :pending)
-task.pending?      # => true
-task.in_progress!  # ステータスを変更
-task.status        # => "in_progress"
-```
-
----
-
-## Step 4: Tasksコントローラーの作成
-
-```bash
-rails generate controller Api::V1::Tasks
-```
-
-**app/controllers/api/v1/tasks_controller.rb**
-```ruby
-module Api
-  module V1
-    class TasksController < ApplicationController
-      before_action :authenticate_user!
-      before_action :set_project
-      before_action :set_task, only: [:show, :update, :destroy]
-
-      # GET /api/v1/projects/:project_id/tasks
-      def index
-        tasks = @project.tasks.ordered
-        render json: { tasks: tasks }
-      end
-
-      # GET /api/v1/projects/:project_id/tasks/:id
-      def show
-        render json: { task: @task }
-      end
-
-      # POST /api/v1/projects/:project_id/tasks
-      def create
-        task = @project.tasks.build(task_params)
-
-        if task.save
-          render json: { task: task }, status: :created
-        else
-          render json: { errors: task.errors.full_messages }, status: :unprocessable_entity
-        end
-      end
-
-      # PATCH /api/v1/projects/:project_id/tasks/:id
-      def update
-        if @task.update(task_params)
-          render json: { task: @task }
-        else
-          render json: { errors: @task.errors.full_messages }, status: :unprocessable_entity
-        end
-      end
-
-      # DELETE /api/v1/projects/:project_id/tasks/:id
-      def destroy
-        @task.destroy
-        render json: { message: 'タスクを削除しました' }
-      end
-
-      private
-
-      def set_project
-        @project = current_user.projects.find(params[:project_id])
-      end
-
-      def set_task
-        @task = @project.tasks.find(params[:id])
-      end
-
-      def task_params
-        params.require(:task).permit(:title, :description, :status, :due_date)
-      end
-    end
-  end
-end
-```
-
----
-
-## Step 5: ネストしたルーティング
-
-**config/routes.rb** を更新：
-
-```ruby
-Rails.application.routes.draw do
-  namespace :api do
-    namespace :v1 do
-      get 'health', to: 'health#index'
-
-      namespace :auth do
-        post 'signup', to: 'registrations#create'
-        post 'login', to: 'sessions#create'
-        get 'me', to: 'me#show'
-      end
-
-      resources :projects do
-        resources :tasks
-      end
-    end
-  end
-end
-```
-
-ルーティング確認：
-
-```bash
-rails routes | grep tasks
-```
-
-```
-api_v1_project_tasks     GET    /api/v1/projects/:project_id/tasks(.:format)
-                         POST   /api/v1/projects/:project_id/tasks(.:format)
-api_v1_project_task      GET    /api/v1/projects/:project_id/tasks/:id(.:format)
-                         PATCH  /api/v1/projects/:project_id/tasks/:id(.:format)
-                         DELETE /api/v1/projects/:project_id/tasks/:id(.:format)
-```
-
-URLに`project_id`が含まれることで、どのプロジェクトのタスクかが明確になります。
-
----
-
-## Step 6: プロジェクト詳細にタスク数を追加
-
-**app/controllers/api/v1/projects_controller.rb** の `index` と `show` を更新：
-
-```ruby
-# indexメソッド
-def index
-  projects = current_user.projects.order(created_at: :desc)
-  render json: {
-    projects: projects.map { |p| project_with_task_count(p) }
+    return true;
+  } catch {
+    logout();
+    return false;
   }
-end
+}
 
-# showメソッド
-def show
-  render json: { project: project_with_task_count(@project) }
-end
+async function getValidAccessToken(): Promise<string | null> {
+  const { tokens, isTokenExpired } = useAuthStore.getState();
 
-private
+  if (!tokens) return null;
 
-def project_with_task_count(project)
-  {
-    id: project.id,
-    name: project.name,
-    description: project.description,
-    task_count: project.tasks.count,
-    completed_task_count: project.tasks.completed.count,
-    created_at: project.created_at,
-    updated_at: project.updated_at
+  if (isTokenExpired()) {
+    // 並行リクエストでリフレッシュが重複しないように
+    if (!refreshPromise) {
+      refreshPromise = refreshAccessToken().finally(() => {
+        refreshPromise = null;
+      });
+    }
+
+    const success = await refreshPromise;
+    if (!success) return null;
+
+    // 更新後のトークンを取得
+    return useAuthStore.getState().tokens?.accessToken ?? null;
   }
-end
+
+  return tokens.accessToken;
+}
+
+// 認証付きAPIクライアント
+export const apiClient: KyInstance = ky.create({
+  prefixUrl: API_BASE_URL,
+  timeout: 30000,
+  hooks: {
+    beforeRequest: [
+      async (request) => {
+        const token = await getValidAccessToken();
+        if (token) {
+          request.headers.set('Authorization', `Bearer ${token}`);
+        }
+      },
+    ],
+    afterResponse: [
+      async (request, options, response) => {
+        if (response.status === 401) {
+          const { logout } = useAuthStore.getState();
+          logout();
+          window.location.href = '/login';
+        }
+        return response;
+      },
+    ],
+  },
+});
+
+// 認証なしAPIクライアント（ログイン・登録用）
+export const publicApiClient: KyInstance = ky.create({
+  prefixUrl: API_BASE_URL,
+  timeout: 30000,
+});
+
+// 型付きAPIレスポンス
+export interface ApiResponse<T> {
+  data: T;
+  meta?: {
+    currentPage: number;
+    totalPages: number;
+    totalCount: number;
+    perPage: number;
+  };
+}
+
+export interface ApiError {
+  error: {
+    code: string;
+    message: string;
+    details?: Record<string, string[]>;
+  };
+}
+
+export function isApiError(error: unknown): error is { response: Response } {
+  return typeof error === 'object' && error !== null && 'response' in error;
+}
 ```
 
 ---
 
-## Step 7: タスクサービスの作成（React側）
+## Step 3: 認証フック
 
-**src/services/taskService.js** (新規作成)
-```javascript
-import api from './api';
+**src/hooks/useAuth.ts:**
+```typescript
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useNavigate } from 'react-router-dom';
+import { publicApiClient, apiClient, type ApiError, isApiError } from '@/lib/api/client';
+import { useAuthStore } from '@/stores/authStore';
 
-export const getTasks = async (projectId) => {
-  const response = await api.get(`/api/v1/projects/${projectId}/tasks`);
-  return response.data;
-};
+interface LoginCredentials {
+  email: string;
+  password: string;
+}
 
-export const getTask = async (projectId, taskId) => {
-  const response = await api.get(`/api/v1/projects/${projectId}/tasks/${taskId}`);
-  return response.data;
-};
+interface SignupData {
+  name: string;
+  email: string;
+  password: string;
+  passwordConfirmation: string;
+}
 
-export const createTask = async (projectId, taskData) => {
-  const response = await api.post(`/api/v1/projects/${projectId}/tasks`, {
-    task: taskData,
+interface AuthResponse {
+  user: {
+    id: number;
+    email: string;
+    name: string;
+    role: string;
+  };
+  access_token: string;
+  refresh_token: string;
+  expires_in: number;
+}
+
+export function useAuth() {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { user, isAuthenticated, setAuth, logout: clearAuth, hasRole, canPerform } = useAuthStore();
+
+  // 現在のユーザー情報を取得
+  const { data: currentUser, isLoading } = useQuery({
+    queryKey: ['auth', 'me'],
+    queryFn: async () => {
+      const response = await apiClient.get('api/v1/auth/me').json<{ user: AuthResponse['user'] }>();
+      return response.user;
+    },
+    enabled: isAuthenticated,
+    staleTime: 5 * 60 * 1000, // 5分
+    retry: false,
   });
-  return response.data;
-};
 
-export const updateTask = async (projectId, taskId, taskData) => {
-  const response = await api.patch(`/api/v1/projects/${projectId}/tasks/${taskId}`, {
-    task: taskData,
+  // ログイン
+  const loginMutation = useMutation({
+    mutationFn: async (credentials: LoginCredentials) => {
+      const response = await publicApiClient.post('api/v1/auth/login', {
+        json: credentials,
+      }).json<AuthResponse>();
+      return response;
+    },
+    onSuccess: (data) => {
+      setAuth(
+        {
+          id: data.user.id,
+          email: data.user.email,
+          name: data.user.name,
+          role: data.user.role as 'viewer' | 'member' | 'admin' | 'owner',
+        },
+        {
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token,
+          expiresAt: Date.now() + data.expires_in * 1000,
+        }
+      );
+      queryClient.invalidateQueries({ queryKey: ['auth'] });
+      navigate('/dashboard');
+    },
   });
-  return response.data;
-};
 
-export const deleteTask = async (projectId, taskId) => {
-  const response = await api.delete(`/api/v1/projects/${projectId}/tasks/${taskId}`);
-  return response.data;
-};
+  // サインアップ
+  const signupMutation = useMutation({
+    mutationFn: async (data: SignupData) => {
+      const response = await publicApiClient.post('api/v1/auth/signup', {
+        json: {
+          user: {
+            name: data.name,
+            email: data.email,
+            password: data.password,
+            password_confirmation: data.passwordConfirmation,
+          },
+        },
+      }).json<AuthResponse>();
+      return response;
+    },
+    onSuccess: (data) => {
+      setAuth(
+        {
+          id: data.user.id,
+          email: data.user.email,
+          name: data.user.name,
+          role: data.user.role as 'viewer' | 'member' | 'admin' | 'owner',
+        },
+        {
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token,
+          expiresAt: Date.now() + data.expires_in * 1000,
+        }
+      );
+      navigate('/dashboard');
+    },
+  });
+
+  // ログアウト
+  const logoutMutation = useMutation({
+    mutationFn: async () => {
+      await apiClient.delete('api/v1/auth/logout');
+    },
+    onSettled: () => {
+      clearAuth();
+      queryClient.clear();
+      navigate('/login');
+    },
+  });
+
+  const login = (credentials: LoginCredentials) => loginMutation.mutate(credentials);
+  const signup = (data: SignupData) => signupMutation.mutate(data);
+  const logout = () => logoutMutation.mutate();
+
+  return {
+    user: currentUser ?? user,
+    isAuthenticated,
+    isLoading: isLoading || loginMutation.isPending || signupMutation.isPending,
+    login,
+    signup,
+    logout,
+    loginError: loginMutation.error,
+    signupError: signupMutation.error,
+    hasRole,
+    canPerform,
+  };
+}
+
+// エラーメッセージ抽出ヘルパー
+export async function extractErrorMessage(error: unknown): Promise<string> {
+  if (isApiError(error)) {
+    try {
+      const errorBody = await error.response.json() as ApiError;
+      return errorBody.error.message;
+    } catch {
+      return 'エラーが発生しました';
+    }
+  }
+  return 'ネットワークエラーが発生しました';
+}
 ```
 
 ---
 
-## Step 8: タスク一覧コンポーネント
+## Step 4: Protected Route コンポーネント
 
-**src/components/TaskList.jsx** (新規作成)
-```jsx
-import { useState } from 'react';
-import { updateTask, deleteTask } from '../services/taskService';
-import './TaskList.css';
+**src/components/auth/ProtectedRoute.tsx:**
+```typescript
+import { Navigate, useLocation } from 'react-router-dom';
+import { useAuthStore } from '@/stores/authStore';
+import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
 
-const STATUS_LABELS = {
-  pending: '未着手',
-  in_progress: '進行中',
-  completed: '完了',
-};
+interface ProtectedRouteProps {
+  children: React.ReactNode;
+  requiredRole?: 'viewer' | 'member' | 'admin' | 'owner';
+  requiredPermission?: string;
+}
 
-const STATUS_COLORS = {
-  pending: '#6c757d',
-  in_progress: '#007bff',
-  completed: '#28a745',
-};
+export function ProtectedRoute({
+  children,
+  requiredRole,
+  requiredPermission,
+}: ProtectedRouteProps) {
+  const location = useLocation();
+  const { isAuthenticated, isLoading, hasRole, canPerform } = useAuthStore();
 
-function TaskList({ projectId, tasks, onTaskUpdated, onTaskDeleted, onEditTask }) {
-  const [updating, setUpdating] = useState(null);
-
-  const handleStatusChange = async (task, newStatus) => {
-    setUpdating(task.id);
-    try {
-      const data = await updateTask(projectId, task.id, { status: newStatus });
-      onTaskUpdated(data.task);
-    } catch (err) {
-      alert('ステータスの更新に失敗しました');
-    } finally {
-      setUpdating(null);
-    }
-  };
-
-  const handleDelete = async (task) => {
-    if (!window.confirm(`「${task.title}」を削除しますか？`)) {
-      return;
-    }
-
-    try {
-      await deleteTask(projectId, task.id);
-      onTaskDeleted(task.id);
-    } catch (err) {
-      alert('削除に失敗しました');
-    }
-  };
-
-  const formatDate = (dateString) => {
-    if (!dateString) return null;
-    const date = new Date(dateString);
-    return date.toLocaleDateString('ja-JP');
-  };
-
-  const isOverdue = (dateString) => {
-    if (!dateString) return false;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    return new Date(dateString) < today;
-  };
-
-  if (tasks.length === 0) {
+  if (isLoading) {
     return (
-      <div className="task-list-empty">
-        <p>タスクがありません</p>
+      <div className="flex items-center justify-center min-h-screen">
+        <LoadingSpinner size="lg" />
       </div>
     );
   }
 
-  return (
-    <div className="task-list">
-      {tasks.map((task) => (
-        <div
-          key={task.id}
-          className={`task-item ${task.status}`}
-        >
-          <div className="task-main">
-            <div className="task-header">
-              <span
-                className="task-status"
-                style={{ backgroundColor: STATUS_COLORS[task.status] }}
-              >
-                {STATUS_LABELS[task.status]}
-              </span>
-              <h3 className={task.status === 'completed' ? 'completed' : ''}>
-                {task.title}
-              </h3>
-            </div>
+  if (!isAuthenticated) {
+    return <Navigate to="/login" state={{ from: location }} replace />;
+  }
 
-            {task.description && (
-              <p className="task-description">{task.description}</p>
-            )}
+  // ロールチェック
+  if (requiredRole && !hasRole(requiredRole)) {
+    return <Navigate to="/unauthorized" replace />;
+  }
 
-            {task.due_date && (
-              <p className={`task-due-date ${isOverdue(task.due_date) && task.status !== 'completed' ? 'overdue' : ''}`}>
-                締切: {formatDate(task.due_date)}
-                {isOverdue(task.due_date) && task.status !== 'completed' && ' (期限切れ)'}
-              </p>
-            )}
-          </div>
+  // 権限チェック
+  if (requiredPermission && !canPerform(requiredPermission)) {
+    return <Navigate to="/unauthorized" replace />;
+  }
 
-          <div className="task-actions">
-            <select
-              value={task.status}
-              onChange={(e) => handleStatusChange(task, e.target.value)}
-              disabled={updating === task.id}
-              className="status-select"
-            >
-              <option value="pending">未着手</option>
-              <option value="in_progress">進行中</option>
-              <option value="completed">完了</option>
-            </select>
-
-            <button
-              onClick={() => onEditTask(task)}
-              className="btn btn-sm"
-            >
-              編集
-            </button>
-
-            <button
-              onClick={() => handleDelete(task)}
-              className="btn btn-sm btn-danger"
-            >
-              削除
-            </button>
-          </div>
-        </div>
-      ))}
-    </div>
-  );
+  return <>{children}</>;
 }
-
-export default TaskList;
 ```
 
-**src/components/TaskList.css** (新規作成)
-```css
-.task-list {
-  display: flex;
-  flex-direction: column;
-  gap: 1rem;
+**src/components/auth/PublicRoute.tsx:**
+```typescript
+import { Navigate, useLocation } from 'react-router-dom';
+import { useAuthStore } from '@/stores/authStore';
+
+interface PublicRouteProps {
+  children: React.ReactNode;
 }
 
-.task-list-empty {
-  text-align: center;
-  padding: 2rem;
-  color: #666;
-}
+export function PublicRoute({ children }: PublicRouteProps) {
+  const location = useLocation();
+  const { isAuthenticated, isLoading } = useAuthStore();
 
-.task-item {
-  background: #f8f9fa;
-  border-radius: 8px;
-  padding: 1rem;
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 1rem;
-}
+  if (isLoading) {
+    return null;
+  }
 
-.task-item.completed {
-  opacity: 0.7;
-}
+  if (isAuthenticated) {
+    const from = (location.state as { from?: Location })?.from?.pathname || '/dashboard';
+    return <Navigate to={from} replace />;
+  }
 
-.task-main {
-  flex: 1;
-}
-
-.task-header {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  margin-bottom: 0.5rem;
-}
-
-.task-status {
-  font-size: 0.75rem;
-  color: white;
-  padding: 0.25rem 0.5rem;
-  border-radius: 4px;
-  white-space: nowrap;
-}
-
-.task-item h3 {
-  margin: 0;
-  font-size: 1rem;
-  color: #333;
-}
-
-.task-item h3.completed {
-  text-decoration: line-through;
-  color: #999;
-}
-
-.task-description {
-  margin: 0.5rem 0;
-  color: #666;
-  font-size: 0.875rem;
-}
-
-.task-due-date {
-  margin: 0.5rem 0 0;
-  font-size: 0.8rem;
-  color: #666;
-}
-
-.task-due-date.overdue {
-  color: #dc3545;
-  font-weight: 500;
-}
-
-.task-actions {
-  display: flex;
-  gap: 0.5rem;
-  align-items: center;
-  flex-shrink: 0;
-}
-
-.status-select {
-  padding: 0.375rem 0.5rem;
-  border: 1px solid #ddd;
-  border-radius: 4px;
-  font-size: 0.8rem;
+  return <>{children}</>;
 }
 ```
 
 ---
 
-## Step 9: タスク作成・編集モーダル
+## Step 5: 認可コンポーネント
 
-**src/components/TaskModal.jsx** (新規作成)
-```jsx
-import { useState, useEffect } from 'react';
-import { createTask, updateTask } from '../services/taskService';
-import './TaskModal.css';
+**src/components/auth/Can.tsx:**
+```typescript
+import { useAuthStore } from '@/stores/authStore';
 
-function TaskModal({ projectId, task, onClose, onSaved }) {
-  const isEditing = !!task;
-  const [formData, setFormData] = useState({
-    title: '',
-    description: '',
-    status: 'pending',
-    due_date: '',
+interface CanProps {
+  perform: string;
+  on?: string;
+  children: React.ReactNode;
+  fallback?: React.ReactNode;
+}
+
+export function Can({ perform, on, children, fallback = null }: CanProps) {
+  const { canPerform } = useAuthStore();
+
+  if (canPerform(perform, on)) {
+    return <>{children}</>;
+  }
+
+  return <>{fallback}</>;
+}
+
+interface HasRoleProps {
+  role: 'viewer' | 'member' | 'admin' | 'owner';
+  children: React.ReactNode;
+  fallback?: React.ReactNode;
+}
+
+export function HasRole({ role, children, fallback = null }: HasRoleProps) {
+  const { hasRole } = useAuthStore();
+
+  if (hasRole(role)) {
+    return <>{children}</>;
+  }
+
+  return <>{fallback}</>;
+}
+
+interface IsOwnerProps {
+  ownerId: number;
+  children: React.ReactNode;
+  fallback?: React.ReactNode;
+}
+
+export function IsOwner({ ownerId, children, fallback = null }: IsOwnerProps) {
+  const { user } = useAuthStore();
+
+  if (user?.id === ownerId) {
+    return <>{children}</>;
+  }
+
+  return <>{fallback}</>;
+}
+```
+
+---
+
+## Step 6: ログインページ
+
+**src/pages/auth/LoginPage.tsx:**
+```typescript
+import { useState } from 'react';
+import { Link } from 'react-router-dom';
+import { useForm } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { z } from 'zod';
+import { useAuth, extractErrorMessage } from '@/hooks/useAuth';
+import { Button } from '@/components/ui/Button';
+import { Input } from '@/components/ui/Input';
+import { Alert } from '@/components/ui/Alert';
+
+const loginSchema = z.object({
+  email: z.string().email('有効なメールアドレスを入力してください'),
+  password: z.string().min(1, 'パスワードを入力してください'),
+});
+
+type LoginFormData = z.infer<typeof loginSchema>;
+
+export function LoginPage() {
+  const { login, isLoading, loginError } = useAuth();
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const {
+    register,
+    handleSubmit,
+    formState: { errors },
+  } = useForm<LoginFormData>({
+    resolver: zodResolver(loginSchema),
   });
-  const [errors, setErrors] = useState([]);
-  const [loading, setLoading] = useState(false);
 
-  useEffect(() => {
-    if (task) {
-      setFormData({
-        title: task.title,
-        description: task.description || '',
-        status: task.status,
-        due_date: task.due_date || '',
-      });
-    }
-  }, [task]);
-
-  const handleChange = (e) => {
-    const { name, value } = e.target;
-    setFormData((prev) => ({
-      ...prev,
-      [name]: value,
-    }));
-  };
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    setErrors([]);
-    setLoading(true);
-
+  const onSubmit = async (data: LoginFormData) => {
+    setErrorMessage(null);
     try {
-      let data;
-      if (isEditing) {
-        data = await updateTask(projectId, task.id, formData);
-      } else {
-        data = await createTask(projectId, formData);
-      }
-      onSaved(data.task, isEditing);
-      onClose();
-    } catch (err) {
-      setErrors(err.response?.data?.errors || ['保存に失敗しました']);
-    } finally {
-      setLoading(false);
+      login(data);
+    } catch (error) {
+      const message = await extractErrorMessage(error);
+      setErrorMessage(message);
     }
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <h2>{isEditing ? 'タスクを編集' : '新規タスク'}</h2>
-          <button onClick={onClose} className="modal-close">&times;</button>
+    <div className="min-h-screen flex items-center justify-center bg-gray-50 py-12 px-4 sm:px-6 lg:px-8">
+      <div className="max-w-md w-full space-y-8">
+        <div>
+          <h2 className="mt-6 text-center text-3xl font-extrabold text-gray-900">
+            アカウントにログイン
+          </h2>
+          <p className="mt-2 text-center text-sm text-gray-600">
+            または{' '}
+            <Link
+              to="/signup"
+              className="font-medium text-primary-600 hover:text-primary-500"
+            >
+              新規アカウントを作成
+            </Link>
+          </p>
         </div>
 
-        {errors.length > 0 && (
-          <div className="error-message">
-            <ul>
-              {errors.map((error, index) => (
-                <li key={index}>{error}</li>
-              ))}
-            </ul>
-          </div>
+        {(errorMessage || loginError) && (
+          <Alert variant="error">
+            {errorMessage || 'ログインに失敗しました'}
+          </Alert>
         )}
 
-        <form onSubmit={handleSubmit}>
-          <div className="form-group">
-            <label htmlFor="title">タイトル *</label>
-            <input
-              type="text"
-              id="title"
-              name="title"
-              value={formData.title}
-              onChange={handleChange}
-              required
-              maxLength={200}
-              disabled={loading}
+        <form className="mt-8 space-y-6" onSubmit={handleSubmit(onSubmit)}>
+          <div className="space-y-4">
+            <Input
+              label="メールアドレス"
+              type="email"
+              autoComplete="email"
+              {...register('email')}
+              error={errors.email?.message}
+            />
+
+            <Input
+              label="パスワード"
+              type="password"
+              autoComplete="current-password"
+              {...register('password')}
+              error={errors.password?.message}
             />
           </div>
 
-          <div className="form-group">
-            <label htmlFor="description">説明</label>
-            <textarea
-              id="description"
-              name="description"
-              value={formData.description}
-              onChange={handleChange}
-              rows={3}
-              maxLength={1000}
-              disabled={loading}
-            />
-          </div>
-
-          <div className="form-row">
-            <div className="form-group">
-              <label htmlFor="status">ステータス</label>
-              <select
-                id="status"
-                name="status"
-                value={formData.status}
-                onChange={handleChange}
-                disabled={loading}
-              >
-                <option value="pending">未着手</option>
-                <option value="in_progress">進行中</option>
-                <option value="completed">完了</option>
-              </select>
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="due_date">締切日</label>
+          <div className="flex items-center justify-between">
+            <div className="flex items-center">
               <input
-                type="date"
-                id="due_date"
-                name="due_date"
-                value={formData.due_date}
-                onChange={handleChange}
-                disabled={loading}
+                id="remember-me"
+                name="remember-me"
+                type="checkbox"
+                className="h-4 w-4 text-primary-600 focus:ring-primary-500 border-gray-300 rounded"
               />
+              <label
+                htmlFor="remember-me"
+                className="ml-2 block text-sm text-gray-900"
+              >
+                ログイン状態を維持
+              </label>
+            </div>
+
+            <div className="text-sm">
+              <Link
+                to="/forgot-password"
+                className="font-medium text-primary-600 hover:text-primary-500"
+              >
+                パスワードをお忘れですか？
+              </Link>
             </div>
           </div>
 
-          <div className="modal-actions">
-            <button
-              type="button"
-              onClick={onClose}
-              className="btn btn-secondary"
-              disabled={loading}
-            >
-              キャンセル
-            </button>
-            <button type="submit" className="btn btn-primary" disabled={loading}>
-              {loading ? '保存中...' : '保存'}
-            </button>
-          </div>
+          <Button
+            type="submit"
+            className="w-full"
+            isLoading={isLoading}
+          >
+            ログイン
+          </Button>
         </form>
       </div>
     </div>
   );
 }
-
-export default TaskModal;
 ```
 
-**src/components/TaskModal.css** (新規作成)
-```css
-.modal-overlay {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: rgba(0, 0, 0, 0.5);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 1000;
-}
+---
 
-.modal-content {
-  background: white;
-  border-radius: 8px;
-  width: 100%;
-  max-width: 500px;
-  max-height: 90vh;
-  overflow-y: auto;
-}
+## Step 7: ルーティング設定
 
-.modal-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 1rem 1.5rem;
-  border-bottom: 1px solid #eee;
-}
+**src/routes/index.tsx:**
+```typescript
+import { createBrowserRouter, RouterProvider } from 'react-router-dom';
+import { ProtectedRoute } from '@/components/auth/ProtectedRoute';
+import { PublicRoute } from '@/components/auth/PublicRoute';
+import { RootLayout } from '@/layouts/RootLayout';
+import { DashboardLayout } from '@/layouts/DashboardLayout';
+import { LoginPage } from '@/pages/auth/LoginPage';
+import { SignupPage } from '@/pages/auth/SignupPage';
+import { DashboardPage } from '@/pages/DashboardPage';
+import { ProjectsPage } from '@/pages/projects/ProjectsPage';
+import { ProjectDetailPage } from '@/pages/projects/ProjectDetailPage';
+import { SettingsPage } from '@/pages/settings/SettingsPage';
+import { AdminPage } from '@/pages/admin/AdminPage';
+import { UnauthorizedPage } from '@/pages/errors/UnauthorizedPage';
+import { NotFoundPage } from '@/pages/errors/NotFoundPage';
 
-.modal-header h2 {
-  margin: 0;
-  font-size: 1.25rem;
-}
+const router = createBrowserRouter([
+  {
+    path: '/',
+    element: <RootLayout />,
+    children: [
+      // 公開ルート
+      {
+        path: 'login',
+        element: (
+          <PublicRoute>
+            <LoginPage />
+          </PublicRoute>
+        ),
+      },
+      {
+        path: 'signup',
+        element: (
+          <PublicRoute>
+            <SignupPage />
+          </PublicRoute>
+        ),
+      },
 
-.modal-close {
-  background: none;
-  border: none;
-  font-size: 1.5rem;
-  cursor: pointer;
-  color: #666;
-}
+      // 認証必須ルート
+      {
+        element: (
+          <ProtectedRoute>
+            <DashboardLayout />
+          </ProtectedRoute>
+        ),
+        children: [
+          {
+            path: 'dashboard',
+            element: <DashboardPage />,
+          },
+          {
+            path: 'projects',
+            element: <ProjectsPage />,
+          },
+          {
+            path: 'projects/:projectId',
+            element: <ProjectDetailPage />,
+          },
+          {
+            path: 'settings',
+            element: <SettingsPage />,
+          },
+        ],
+      },
 
-.modal-content form {
-  padding: 1.5rem;
-}
+      // 管理者専用ルート
+      {
+        path: 'admin',
+        element: (
+          <ProtectedRoute requiredRole="admin">
+            <DashboardLayout />
+          </ProtectedRoute>
+        ),
+        children: [
+          {
+            index: true,
+            element: <AdminPage />,
+          },
+        ],
+      },
 
-.form-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 1rem;
-}
+      // エラーページ
+      {
+        path: 'unauthorized',
+        element: <UnauthorizedPage />,
+      },
+      {
+        path: '*',
+        element: <NotFoundPage />,
+      },
+    ],
+  },
+]);
 
-.form-group {
-  margin-bottom: 1rem;
-}
-
-.form-group label {
-  display: block;
-  margin-bottom: 0.5rem;
-  font-weight: 500;
-}
-
-.form-group input,
-.form-group textarea,
-.form-group select {
-  width: 100%;
-  padding: 0.5rem;
-  border: 1px solid #ddd;
-  border-radius: 4px;
-  font-size: 1rem;
-  font-family: inherit;
-}
-
-.modal-actions {
-  display: flex;
-  gap: 1rem;
-  justify-content: flex-end;
-  margin-top: 1.5rem;
-}
-
-.error-message {
-  background-color: #fee;
-  border: 1px solid #fcc;
-  color: #c00;
-  padding: 1rem;
-  margin: 0 1.5rem;
-  border-radius: 4px;
-}
-
-.error-message ul {
-  margin: 0;
-  padding-left: 1.25rem;
+export function AppRouter() {
+  return <RouterProvider router={router} />;
 }
 ```
 
 ---
 
-## Step 10: プロジェクト詳細ページにタスク機能を追加
+## Step 8: 認証状態の初期化
 
-**src/pages/ProjectDetail.jsx** を更新：
+**src/App.tsx:**
+```typescript
+import { useEffect } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { ReactQueryDevtools } from '@tanstack/react-query-devtools';
+import { AppRouter } from '@/routes';
+import { useAuthStore } from '@/stores/authStore';
+import { Toaster } from '@/components/ui/Toaster';
 
-```jsx
-import { useState, useEffect } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
-import { getProject, deleteProject } from '../services/projectService';
-import { getTasks } from '../services/taskService';
-import TaskList from '../components/TaskList';
-import TaskModal from '../components/TaskModal';
-import './ProjectDetail.css';
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 1000 * 60 * 5, // 5分
+      retry: 1,
+      refetchOnWindowFocus: false,
+    },
+  },
+});
 
-function ProjectDetail() {
-  const { id } = useParams();
-  const navigate = useNavigate();
-  const [project, setProject] = useState(null);
-  const [tasks, setTasks] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-  const [showTaskModal, setShowTaskModal] = useState(false);
-  const [editingTask, setEditingTask] = useState(null);
+function AuthInitializer({ children }: { children: React.ReactNode }) {
+  const { setLoading, isAuthenticated, tokens } = useAuthStore();
 
   useEffect(() => {
-    fetchData();
-  }, [id]);
+    // 初期ロード完了
+    setLoading(false);
 
-  const fetchData = async () => {
-    try {
-      const [projectData, tasksData] = await Promise.all([
-        getProject(id),
-        getTasks(id),
-      ]);
-      setProject(projectData.project);
-      setTasks(tasksData.tasks);
-    } catch (err) {
-      setError('データの取得に失敗しました');
-    } finally {
-      setLoading(false);
+    // トークン有効期限のチェック
+    if (isAuthenticated && tokens) {
+      const checkInterval = setInterval(() => {
+        const { isTokenExpired } = useAuthStore.getState();
+        if (isTokenExpired()) {
+          // トークンリフレッシュはAPIクライアントで自動的に行われる
+          console.debug('Token refresh will be triggered on next request');
+        }
+      }, 60 * 1000); // 1分ごとにチェック
+
+      return () => clearInterval(checkInterval);
     }
-  };
+  }, [isAuthenticated, tokens, setLoading]);
 
-  const handleDeleteProject = async () => {
-    if (!window.confirm('このプロジェクトを削除しますか？関連するすべてのタスクも削除されます。')) {
-      return;
-    }
+  return <>{children}</>;
+}
 
-    try {
-      await deleteProject(id);
-      navigate('/projects');
-    } catch (err) {
-      alert('削除に失敗しました');
-    }
-  };
+export function App() {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <AuthInitializer>
+        <AppRouter />
+        <Toaster />
+      </AuthInitializer>
+      <ReactQueryDevtools initialIsOpen={false} />
+    </QueryClientProvider>
+  );
+}
+```
 
-  const handleTaskSaved = (savedTask, isEditing) => {
-    if (isEditing) {
-      setTasks(tasks.map((t) => (t.id === savedTask.id ? savedTask : t)));
-    } else {
-      setTasks([savedTask, ...tasks]);
-    }
-  };
+---
 
-  const handleTaskUpdated = (updatedTask) => {
-    setTasks(tasks.map((t) => (t.id === updatedTask.id ? updatedTask : t)));
-  };
+## Step 9: 認可に基づくUI表示
 
-  const handleTaskDeleted = (taskId) => {
-    setTasks(tasks.filter((t) => t.id !== taskId));
-  };
+**src/pages/projects/ProjectDetailPage.tsx:**
+```typescript
+import { useParams } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import { Can, IsOwner, HasRole } from '@/components/auth/Can';
+import { useProject } from '@/hooks/useProjects';
+import { Button } from '@/components/ui/Button';
+import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
 
-  const handleEditTask = (task) => {
-    setEditingTask(task);
-    setShowTaskModal(true);
-  };
+export function ProjectDetailPage() {
+  const { projectId } = useParams<{ projectId: string }>();
+  const { data: project, isLoading } = useProject(projectId!);
 
-  const handleCloseModal = () => {
-    setShowTaskModal(false);
-    setEditingTask(null);
-  };
+  if (isLoading) {
+    return <LoadingSpinner />;
+  }
 
-  if (loading) return <div className="loading">読み込み中...</div>;
-  if (error) return <div className="error">{error}</div>;
-  if (!project) return <div className="error">プロジェクトが見つかりません</div>;
+  if (!project) {
+    return <div>プロジェクトが見つかりません</div>;
+  }
 
   return (
-    <div className="project-detail-page">
-      <div className="project-detail-header">
-        <Link to="/projects" className="back-link">
-          ← プロジェクト一覧に戻る
-        </Link>
+    <div className="container mx-auto py-8">
+      <div className="flex justify-between items-center mb-8">
+        <h1 className="text-3xl font-bold">{project.name}</h1>
+
+        <div className="flex gap-2">
+          {/* プロジェクトオーナーまたは管理者のみ編集可能 */}
+          <IsOwner ownerId={project.ownerId}>
+            <Button variant="secondary">編集</Button>
+          </IsOwner>
+
+          <HasRole role="admin">
+            <Button variant="secondary">編集</Button>
+          </HasRole>
+
+          {/* 管理者以上のみ削除可能 */}
+          <Can perform="delete" on="project">
+            <Button variant="danger">削除</Button>
+          </Can>
+        </div>
       </div>
 
-      <div className="project-detail-card">
-        <div className="project-info">
-          <h1>{project.name}</h1>
-          <p className="project-description">
-            {project.description || '説明はありません'}
+      <div className="bg-white rounded-lg shadow p-6">
+        <p className="text-gray-600">{project.description}</p>
+
+        <div className="mt-6">
+          <h2 className="text-xl font-semibold mb-4">タスク</h2>
+
+          {/* メンバー以上のみタスク作成可能 */}
+          <Can perform="create" on="task">
+            <Button className="mb-4">タスクを追加</Button>
+          </Can>
+
+          {/* タスク一覧 */}
+          {project.tasks?.map((task) => (
+            <div key={task.id} className="border-b py-4">
+              <div className="flex justify-between">
+                <span>{task.title}</span>
+
+                {/* タスクの担当者または管理者のみ編集可能 */}
+                <IsOwner
+                  ownerId={task.assigneeId}
+                  fallback={
+                    <HasRole role="admin">
+                      <Button size="sm" variant="ghost">編集</Button>
+                    </HasRole>
+                  }
+                >
+                  <Button size="sm" variant="ghost">編集</Button>
+                </IsOwner>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* 組織オーナーのみ表示 */}
+      <HasRole role="owner">
+        <div className="mt-8 bg-yellow-50 border border-yellow-200 rounded-lg p-4">
+          <h3 className="font-semibold text-yellow-800">オーナー専用設定</h3>
+          <p className="text-yellow-700 text-sm mt-2">
+            プロジェクトの高度な設定はこちらから行えます。
           </p>
-          <div className="project-meta">
-            <span>作成日: {new Date(project.created_at).toLocaleDateString('ja-JP')}</span>
-            <span>タスク: {tasks.length}件</span>
-            <span>完了: {tasks.filter(t => t.status === 'completed').length}件</span>
-          </div>
         </div>
-
-        <div className="project-detail-actions">
-          <Link to={`/projects/${id}/edit`} className="btn btn-secondary">
-            編集
-          </Link>
-          <button onClick={handleDeleteProject} className="btn btn-danger">
-            削除
-          </button>
-        </div>
-      </div>
-
-      <div className="tasks-section">
-        <div className="tasks-header">
-          <h2>タスク</h2>
-          <button
-            onClick={() => setShowTaskModal(true)}
-            className="btn btn-primary"
-          >
-            タスクを追加
-          </button>
-        </div>
-
-        <TaskList
-          projectId={id}
-          tasks={tasks}
-          onTaskUpdated={handleTaskUpdated}
-          onTaskDeleted={handleTaskDeleted}
-          onEditTask={handleEditTask}
-        />
-      </div>
-
-      {showTaskModal && (
-        <TaskModal
-          projectId={id}
-          task={editingTask}
-          onClose={handleCloseModal}
-          onSaved={handleTaskSaved}
-        />
-      )}
+      </HasRole>
     </div>
   );
 }
-
-export default ProjectDetail;
-```
-
-**src/pages/ProjectDetail.css** を更新：
-
-```css
-.project-detail-page {
-  padding: 2rem;
-  max-width: 900px;
-  margin: 0 auto;
-}
-
-.project-detail-header {
-  margin-bottom: 1rem;
-}
-
-.back-link {
-  color: #666;
-  text-decoration: none;
-}
-
-.back-link:hover {
-  color: #1a1a2e;
-}
-
-.project-detail-card {
-  background: white;
-  border-radius: 8px;
-  padding: 1.5rem;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 1rem;
-  margin-bottom: 2rem;
-}
-
-.project-info {
-  flex: 1;
-}
-
-.project-info h1 {
-  margin: 0 0 0.5rem;
-  color: #1a1a2e;
-}
-
-.project-description {
-  color: #666;
-  margin: 0 0 1rem;
-}
-
-.project-meta {
-  display: flex;
-  gap: 1.5rem;
-  font-size: 0.875rem;
-  color: #888;
-}
-
-.project-detail-actions {
-  display: flex;
-  gap: 0.5rem;
-}
-
-.tasks-section {
-  background: white;
-  border-radius: 8px;
-  padding: 1.5rem;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-}
-
-.tasks-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 1.5rem;
-}
-
-.tasks-header h2 {
-  margin: 0;
-  color: #1a1a2e;
-}
-
-.loading, .error {
-  text-align: center;
-  padding: 2rem;
-}
-
-.error {
-  color: #dc3545;
-}
-
-.btn {
-  display: inline-block;
-  padding: 0.5rem 1rem;
-  border: none;
-  border-radius: 4px;
-  text-decoration: none;
-  cursor: pointer;
-  font-size: 0.875rem;
-}
-
-.btn-primary {
-  background-color: #1a1a2e;
-  color: white;
-}
-
-.btn-secondary {
-  background-color: #6c757d;
-  color: white;
-}
-
-.btn-danger {
-  background-color: #dc3545;
-  color: white;
-}
 ```
 
 ---
 
-## Step 11: プロジェクト一覧にタスク数を表示
+## Step 10: セッションタイムアウト対応
 
-**src/pages/Projects.jsx** のproject-cardを更新：
+**src/hooks/useSessionTimeout.ts:**
+```typescript
+import { useEffect, useCallback, useRef } from 'react';
+import { useAuthStore } from '@/stores/authStore';
 
-```jsx
-// project-card部分を更新
-<div key={project.id} className="project-card">
-  <h2>{project.name}</h2>
-  <p>{project.description || '説明なし'}</p>
-  <div className="project-stats">
-    <span>タスク: {project.task_count || 0}件</span>
-    <span>完了: {project.completed_task_count || 0}件</span>
-  </div>
-  <div className="project-actions">
-    {/* ... 既存のアクション */}
-  </div>
-</div>
-```
+const SESSION_TIMEOUT = 30 * 60 * 1000; // 30分
+const WARNING_TIME = 5 * 60 * 1000; // 5分前に警告
 
-**src/pages/Projects.css** に追加：
-
-```css
-.project-stats {
-  display: flex;
-  gap: 1rem;
-  margin-bottom: 1rem;
-  font-size: 0.875rem;
-  color: #666;
+interface UseSessionTimeoutOptions {
+  onWarning?: () => void;
+  onTimeout?: () => void;
 }
-```
 
----
+export function useSessionTimeout(options: UseSessionTimeoutOptions = {}) {
+  const { isAuthenticated, logout } = useAuthStore();
+  const timeoutRef = useRef<NodeJS.Timeout>();
+  const warningRef = useRef<NodeJS.Timeout>();
 
-## Step 12: 動作確認
+  const resetTimeout = useCallback(() => {
+    if (timeoutRef.current) clearTimeout(timeoutRef.current);
+    if (warningRef.current) clearTimeout(warningRef.current);
 
-1. プロジェクト詳細ページを開く
-2. 「タスクを追加」ボタンでタスク作成
-3. ステータスの変更が即座に反映されることを確認
-4. 編集・削除が動作することを確認
-5. 締切日の期限切れ表示を確認
+    if (isAuthenticated) {
+      // 警告タイマー
+      warningRef.current = setTimeout(() => {
+        options.onWarning?.();
+      }, SESSION_TIMEOUT - WARNING_TIME);
 
----
+      // タイムアウトタイマー
+      timeoutRef.current = setTimeout(() => {
+        options.onTimeout?.();
+        logout();
+      }, SESSION_TIMEOUT);
+    }
+  }, [isAuthenticated, logout, options]);
 
-## Step 13: Gitにコミット
+  useEffect(() => {
+    if (!isAuthenticated) return;
 
-```bash
-# Rails側
-cd ~/taskflow/taskflow-api
-git add .
-git commit -m "Add Task model with CRUD API"
+    const events = ['mousedown', 'keydown', 'scroll', 'touchstart'];
 
-# React側
-cd ~/taskflow/taskflow-frontend
-git add .
-git commit -m "Add Task CRUD with modal and list"
+    const handleActivity = () => {
+      resetTimeout();
+    };
+
+    events.forEach((event) => {
+      window.addEventListener(event, handleActivity);
+    });
+
+    resetTimeout();
+
+    return () => {
+      events.forEach((event) => {
+        window.removeEventListener(event, handleActivity);
+      });
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+      if (warningRef.current) clearTimeout(warningRef.current);
+    };
+  }, [isAuthenticated, resetTimeout]);
+
+  return { resetTimeout };
+}
 ```
 
 ---
 
 ## まとめ
 
-このレッスンでは以下を学びました：
+このレッスンでは以下を実装しました：
 
-- リレーションシップ（belongs_to, has_many）の設定
-- enumによるステータス管理
-- ネストしたルーティングの実装
-- 親子関係のあるデータのCRUD
-- モーダルを使ったフォーム表示
-- 締切日と期限切れの管理
-
-次のレッスンでは、UIの改善とバリデーションを実装します。
+- **Zustand 認証ストア**: トークンとユーザー情報の永続化
+- **TanStack Query**: サーバー状態の効率的な管理
+- **自動トークンリフレッシュ**: シームレスな認証維持
+- **認可コンポーネント**: ロール・権限に基づくUI制御
+- **セッション管理**: タイムアウトとアクティビティ追跡
 
 ---
 
 ## チャレンジ課題
 
-1. タスクをドラッグ＆ドロップでステータス変更できるカンバンボードを実装してみましょう
+1. **多要素認証（MFA）**: TOTP による2段階認証UIを実装してください
 
-2. タスクの並び替え（締切日順、作成日順、ステータス順）機能を追加してみましょう
+2. **ソーシャルログイン**: Google/GitHub OAuth のフローを追加してください
 
-3. 期限が近いタスク（3日以内）を強調表示してみましょう
+3. **セッション履歴**: 複数デバイスでのログイン状況を表示・管理する機能を実装してください
 
 ---
 
 ## 次のレッスン
 
-[Lesson 9: UIの改善とバリデーション](./lesson-09.md)
+[Lesson 9: プロジェクト・タスク機能実装](./lesson-09.md)

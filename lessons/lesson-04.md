@@ -1,400 +1,576 @@
-# Lesson 4: Rails APIとReactの接続
+# Lesson 4: RESTful API 設計と OpenAPI 仕様
 
 ## このレッスンで学ぶこと
 
-- CORSとは何か、なぜ必要か
-- Rails側のCORS設定
-- Axiosを使ったHTTPリクエスト
-- ReactからAPIを呼び出す方法
-- 環境変数の管理
+- RESTful API 設計の原則（Richardson 成熟度モデル）
+- OpenAPI (Swagger) 仕様による API 定義
+- rswag を使用した API ドキュメント自動生成
+- 統一レスポンス形式の設計
+
+## なぜ API 設計が重要なのか
+
+API は異なるシステム間の「契約」です。良い API 設計は以下をもたらします：
+
+- **開発者体験**: 直感的で予測可能なインターフェース
+- **保守性**: 変更に強い設計
+- **ドキュメント**: 自己説明的な API
 
 ## 前提条件
 
-- Lesson 2、3が完了していること
-- Rails APIとReactプロジェクトが作成済みであること
+- Lesson 2, 3 が完了していること
 
 ---
 
-## Step 1: CORSとは
+## Step 1: RESTful API の原則
 
-**CORS（Cross-Origin Resource Sharing）**は、異なるオリジン間でのリソース共有を制御する仕組みです。
+### Richardson 成熟度モデル
 
-### オリジンとは
+| レベル | 説明 |
+|--------|------|
+| Level 0 | 単一エンドポイント |
+| Level 1 | リソースの概念 |
+| Level 2 | HTTP メソッドの適切な使用 |
+| Level 3 | HATEOAS |
 
-オリジンは「プロトコル + ドメイン + ポート」の組み合わせです：
+### リソース設計
 
-- `http://localhost:3000` (Rails API)
-- `http://localhost:5173` (React)
+```
+GET    /api/v1/projects           # 一覧
+POST   /api/v1/projects           # 作成
+GET    /api/v1/projects/:id       # 詳細
+PATCH  /api/v1/projects/:id       # 更新
+DELETE /api/v1/projects/:id       # 削除
 
-この2つは**異なるオリジン**です（ポートが違う）。
-
-### なぜCORSが必要か
-
-セキュリティ上の理由から、ブラウザは異なるオリジンへのリクエストをデフォルトでブロックします。ReactアプリからRails APIにアクセスするには、Rails側でCORSを許可する設定が必要です。
-
----
-
-## Step 2: rack-corsの設定（Rails側）
-
-### gemのインストール
-
-**taskflow-api/Gemfile** を開き、`rack-cors`のコメントアウトを解除します：
-
-```ruby
-# コメントアウトを解除
-gem "rack-cors"
+# ネストしたリソース
+GET    /api/v1/projects/:id/tasks
+POST   /api/v1/projects/:id/tasks
 ```
 
-gemをインストール：
+---
+
+## Step 2: OpenAPI / rswag のセットアップ
 
 ```bash
-cd ~/taskflow/taskflow-api
-bundle install
+cd ~/projects/taskflow/taskflow-api
+rails generate rswag:install
 ```
 
-### CORS設定ファイルの編集
-
-**config/initializers/cors.rb** を編集します：
-
+**config/initializers/rswag_api.rb:**
 ```ruby
-Rails.application.config.middleware.insert_before 0, Rack::Cors do
-  allow do
-    # 開発環境では React の開発サーバーからのアクセスを許可
-    origins "http://localhost:5173"
+# frozen_string_literal: true
 
-    resource "*",
-      headers: :any,
-      methods: [:get, :post, :put, :patch, :delete, :options, :head],
-      credentials: true
+Rswag::Api.configure do |c|
+  c.openapi_root = Rails.root.join("swagger").to_s
+end
+```
+
+**config/initializers/rswag_ui.rb:**
+```ruby
+# frozen_string_literal: true
+
+Rswag::Ui.configure do |c|
+  c.openapi_endpoint "/api-docs/v1/swagger.yaml", "API V1 Docs"
+end
+```
+
+---
+
+## Step 3: Swagger 仕様テンプレート
+
+**spec/swagger_helper.rb:**
+```ruby
+# frozen_string_literal: true
+
+require "rails_helper"
+
+RSpec.configure do |config|
+  config.openapi_root = Rails.root.join("swagger").to_s
+
+  config.openapi_specs = {
+    "v1/swagger.yaml" => {
+      openapi: "3.0.1",
+      info: {
+        title: "TaskFlow API",
+        version: "v1",
+        description: "エンタープライズタスク管理システム API"
+      },
+      paths: {},
+      servers: [
+        { url: "http://localhost:3000", description: "Development" },
+        { url: "https://api.taskflow.example.com", description: "Production" }
+      ],
+      components: {
+        securitySchemes: {
+          bearer_auth: {
+            type: :http,
+            scheme: :bearer,
+            bearerFormat: :JWT
+          }
+        },
+        schemas: {
+          Error: {
+            type: :object,
+            properties: {
+              error: {
+                type: :object,
+                properties: {
+                  code: { type: :string },
+                  message: { type: :string },
+                  details: { type: :object }
+                },
+                required: %w[code message]
+              }
+            }
+          },
+          PaginationMeta: {
+            type: :object,
+            properties: {
+              currentPage: { type: :integer },
+              totalPages: { type: :integer },
+              totalCount: { type: :integer },
+              perPage: { type: :integer }
+            }
+          },
+          User: {
+            type: :object,
+            properties: {
+              id: { type: :integer },
+              email: { type: :string, format: :email },
+              name: { type: :string },
+              role: { type: :string, enum: %w[admin member guest] },
+              createdAt: { type: :string, format: :"date-time" }
+            },
+            required: %w[id email name role]
+          },
+          Project: {
+            type: :object,
+            properties: {
+              id: { type: :integer },
+              name: { type: :string },
+              description: { type: :string, nullable: true },
+              status: { type: :string, enum: %w[active archived] },
+              tasksCount: { type: :integer },
+              createdAt: { type: :string, format: :"date-time" }
+            },
+            required: %w[id name status]
+          },
+          Task: {
+            type: :object,
+            properties: {
+              id: { type: :integer },
+              title: { type: :string },
+              description: { type: :string, nullable: true },
+              status: { type: :string, enum: %w[pending in_progress completed] },
+              priority: { type: :string, enum: %w[low medium high urgent] },
+              dueDate: { type: :string, format: :date, nullable: true },
+              projectId: { type: :integer },
+              createdAt: { type: :string, format: :"date-time" }
+            },
+            required: %w[id title status priority]
+          }
+        }
+      }
+    }
+  }
+
+  config.openapi_format = :yaml
+end
+```
+
+---
+
+## Step 4: API テスト作成
+
+**spec/requests/api/v1/health_spec.rb:**
+```ruby
+# frozen_string_literal: true
+
+require "swagger_helper"
+
+RSpec.describe "Health API", type: :request do
+  path "/api/v1/health" do
+    get "ヘルスチェック" do
+      tags "System"
+      produces "application/json"
+
+      response "200", "正常" do
+        schema type: :object,
+               properties: {
+                 status: { type: :string },
+                 timestamp: { type: :string, format: :"date-time" },
+                 version: { type: :string },
+                 checks: { type: :object }
+               }
+
+        run_test!
+      end
+    end
   end
 end
 ```
 
-### 設定の説明
+**spec/requests/api/v1/projects_spec.rb:**
+```ruby
+# frozen_string_literal: true
 
-- **origins**: 許可するオリジン（Reactの開発サーバー）
-- **resource "*"**: すべてのパスに対して適用
-- **headers: :any**: すべてのヘッダーを許可
-- **methods**: 許可するHTTPメソッド
-- **credentials: true**: 認証情報（Cookieなど）の送信を許可
+require "swagger_helper"
 
----
+RSpec.describe "Projects API", type: :request do
+  let(:user) { create(:user) }
+  let(:Authorization) { "Bearer #{JwtService.encode(user_id: user.id)}" }
 
-## Step 3: Axiosのインストール（React側）
+  path "/api/v1/projects" do
+    get "プロジェクト一覧" do
+      tags "Projects"
+      security [bearer_auth: []]
+      produces "application/json"
 
-AxiosはHTTPリクエストを簡単に行えるライブラリです。
+      parameter name: :page, in: :query, type: :integer, required: false
+      parameter name: :per_page, in: :query, type: :integer, required: false
+      parameter name: :status, in: :query, type: :string, required: false,
+                enum: %w[active archived]
 
-```bash
-cd ~/taskflow/taskflow-frontend
-npm install axios
-```
+      response "200", "成功" do
+        schema type: :object,
+               properties: {
+                 data: { type: :array, items: { "$ref" => "#/components/schemas/Project" } },
+                 meta: { "$ref" => "#/components/schemas/PaginationMeta" }
+               }
 
----
+        before { create_list(:project, 3, user: user) }
+        run_test!
+      end
 
-## Step 4: API設定ファイルの作成
+      response "401", "認証エラー" do
+        let(:Authorization) { nil }
+        schema "$ref" => "#/components/schemas/Error"
+        run_test!
+      end
+    end
 
-APIの呼び出しを一元管理するファイルを作成します。
+    post "プロジェクト作成" do
+      tags "Projects"
+      security [bearer_auth: []]
+      consumes "application/json"
+      produces "application/json"
 
-**src/services/api.js** (新規作成)
-```javascript
-import axios from 'axios';
-
-const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:3000',
-  headers: {
-    'Content-Type': 'application/json',
-  },
-});
-
-// リクエストインターセプター（認証トークンの付与など）
-api.interceptors.request.use(
-  (config) => {
-    const token = localStorage.getItem('token');
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`;
-    }
-    return config;
-  },
-  (error) => {
-    return Promise.reject(error);
-  }
-);
-
-// レスポンスインターセプター（エラーハンドリング）
-api.interceptors.response.use(
-  (response) => response,
-  (error) => {
-    if (error.response?.status === 401) {
-      // 認証エラーの処理（後で実装）
-      localStorage.removeItem('token');
-    }
-    return Promise.reject(error);
-  }
-);
-
-export default api;
-```
-
-ディレクトリを作成：
-
-```bash
-mkdir src/services
-```
-
----
-
-## Step 5: 環境変数の設定
-
-APIのURLを環境変数で管理します。
-
-**taskflow-frontend/.env** (新規作成)
-```
-VITE_API_URL=http://localhost:3000
-```
-
-**重要**: `.env`ファイルはGitにコミットしないことを推奨します。`.gitignore`に追加しましょう。
-
-**taskflow-frontend/.gitignore** に追加
-```
-.env
-.env.local
-```
-
-### Viteの環境変数
-
-- `VITE_`で始まる環境変数のみがフロントエンドからアクセス可能
-- `import.meta.env.VITE_XXX`でアクセス
-
----
-
-## Step 6: ヘルスチェックAPIの呼び出し
-
-ReactからRails APIのヘルスチェックを呼び出してみましょう。
-
-**src/App.jsx** を更新
-```jsx
-import { useState, useEffect } from 'react';
-import Header from './components/Header';
-import api from './services/api';
-import './App.css';
-
-function App() {
-  const [apiStatus, setApiStatus] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-
-  useEffect(() => {
-    const checkApiHealth = async () => {
-      try {
-        const response = await api.get('/api/v1/health');
-        setApiStatus(response.data);
-        setLoading(false);
-      } catch (err) {
-        setError('APIに接続できません');
-        setLoading(false);
+      parameter name: :project, in: :body, schema: {
+        type: :object,
+        properties: {
+          project: {
+            type: :object,
+            properties: {
+              name: { type: :string },
+              description: { type: :string }
+            },
+            required: %w[name]
+          }
+        }
       }
-    };
 
-    checkApiHealth();
-  }, []);
+      response "201", "作成成功" do
+        let(:project) { { project: { name: "新規プロジェクト" } } }
+        schema type: :object,
+               properties: { data: { "$ref" => "#/components/schemas/Project" } }
+        run_test!
+      end
 
-  return (
-    <div className="app">
-      <Header
-        title="TaskFlow"
-        subtitle="シンプルなタスク管理アプリ"
-      />
+      response "422", "バリデーションエラー" do
+        let(:project) { { project: { name: "" } } }
+        schema "$ref" => "#/components/schemas/Error"
+        run_test!
+      end
+    end
+  end
 
-      <main className="main">
-        <section className="welcome">
-          <h2>ようこそ！</h2>
-          <p>TaskFlowは、プロジェクトとタスクを管理するためのアプリケーションです。</p>
-        </section>
+  path "/api/v1/projects/{id}" do
+    parameter name: :id, in: :path, type: :integer
 
-        <section className="api-status">
-          <h3>API接続状態</h3>
-          {loading && <p>確認中...</p>}
-          {error && <p className="error">{error}</p>}
-          {apiStatus && (
-            <div className="status-info">
-              <p>ステータス: <span className="success">{apiStatus.status}</span></p>
-              <p>メッセージ: {apiStatus.message}</p>
-            </div>
-          )}
-        </section>
-      </main>
+    get "プロジェクト詳細" do
+      tags "Projects"
+      security [bearer_auth: []]
+      produces "application/json"
 
-      <footer className="footer">
-        <p>&copy; 2024 TaskFlow</p>
-      </footer>
-    </div>
-  );
-}
+      response "200", "成功" do
+        let(:id) { create(:project, user: user).id }
+        schema type: :object,
+               properties: { data: { "$ref" => "#/components/schemas/Project" } }
+        run_test!
+      end
 
-export default App;
-```
+      response "404", "見つからない" do
+        let(:id) { 0 }
+        schema "$ref" => "#/components/schemas/Error"
+        run_test!
+      end
+    end
 
-**src/App.css** に追加
-```css
-.api-status {
-  background: white;
-  border-radius: 8px;
-  padding: 2rem;
-  margin-top: 1rem;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-}
+    patch "プロジェクト更新" do
+      tags "Projects"
+      security [bearer_auth: []]
+      consumes "application/json"
+      produces "application/json"
 
-.api-status h3 {
-  margin-top: 0;
-  color: #1a1a2e;
-}
-
-.status-info {
-  background: #f8f9fa;
-  padding: 1rem;
-  border-radius: 4px;
-}
-
-.success {
-  color: #28a745;
-  font-weight: bold;
-}
-
-.error {
-  color: #dc3545;
-}
-```
-
----
-
-## Step 7: useStateとuseEffectの解説
-
-### useState
-
-コンポーネントの状態（データ）を管理するフックです。
-
-```jsx
-const [apiStatus, setApiStatus] = useState(null);
-//     ↑ 現在の値    ↑ 値を更新する関数    ↑ 初期値
-```
-
-`setApiStatus(newValue)`を呼ぶと、コンポーネントが再レンダリングされます。
-
-### useEffect
-
-副作用（データフェッチ、DOM操作など）を実行するフックです。
-
-```jsx
-useEffect(() => {
-  // この中の処理はコンポーネントがマウントされた後に実行される
-  checkApiHealth();
-}, []); // 空の配列 = マウント時に1回だけ実行
-```
-
-第2引数の配列（依存配列）について：
-- `[]`: マウント時に1回だけ実行
-- `[value]`: `value`が変更されるたびに実行
-- 省略: 毎回レンダリング後に実行（非推奨）
-
----
-
-## Step 8: 動作確認
-
-両方のサーバーを起動して確認しましょう。
-
-**ターミナル1（Rails API）:**
-```bash
-cd ~/taskflow/taskflow-api
-rails s
-```
-
-**ターミナル2（React）:**
-```bash
-cd ~/taskflow/taskflow-frontend
-npm run dev
-```
-
-ブラウザで `http://localhost:5173` にアクセスすると、API接続状態に「ステータス: ok」と表示されれば成功です！
-
-### うまくいかない場合
-
-1. **両方のサーバーが起動しているか確認**
-   - Rails: `http://localhost:3000/api/v1/health` にアクセスしてJSONが返るか
-   - React: `http://localhost:5173` にアクセスできるか
-
-2. **CORSエラーが出る場合**
-   - ブラウザの開発者ツール（F12）でConsoleを確認
-   - cors.rbの設定を再確認
-   - Railsサーバーを再起動
-
-3. **ネットワークエラーの場合**
-   - `.env`のAPIのURLが正しいか確認
-   - `http://localhost:3000`（末尾にスラッシュなし）
-
----
-
-## Step 9: APIサービス関数の追加
-
-今後のAPI呼び出しをまとめるために、サービス関数を追加しましょう。
-
-**src/services/healthService.js** (新規作成)
-```javascript
-import api from './api';
-
-export const checkHealth = async () => {
-  const response = await api.get('/api/v1/health');
-  return response.data;
-};
-```
-
-**src/App.jsx** を更新（インポート部分）
-```jsx
-import { useState, useEffect } from 'react';
-import Header from './components/Header';
-import { checkHealth } from './services/healthService';
-import './App.css';
-
-function App() {
-  const [apiStatus, setApiStatus] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-
-  useEffect(() => {
-    const fetchHealth = async () => {
-      try {
-        const data = await checkHealth();
-        setApiStatus(data);
-        setLoading(false);
-      } catch (err) {
-        setError('APIに接続できません');
-        setLoading(false);
+      parameter name: :project, in: :body, schema: {
+        type: :object,
+        properties: {
+          project: {
+            type: :object,
+            properties: {
+              name: { type: :string },
+              description: { type: :string },
+              status: { type: :string }
+            }
+          }
+        }
       }
-    };
 
-    fetchHealth();
-  }, []);
+      response "200", "更新成功" do
+        let(:id) { create(:project, user: user).id }
+        let(:project) { { project: { name: "更新後の名前" } } }
+        run_test!
+      end
+    end
 
-  // ... 以下同じ
-}
+    delete "プロジェクト削除" do
+      tags "Projects"
+      security [bearer_auth: []]
+
+      response "204", "削除成功" do
+        let(:id) { create(:project, user: user).id }
+        run_test!
+      end
+    end
+  end
+end
 ```
-
-このように、API呼び出しをサービスファイルに分離することで、コードの管理がしやすくなります。
 
 ---
 
-## Step 10: Gitにコミット
+## Step 5: OpenAPI 仕様の生成
 
 ```bash
-# Rails側
-cd ~/taskflow/taskflow-api
-git add .
-git commit -m "Add CORS configuration"
-
-# React側
-cd ~/taskflow/taskflow-frontend
-git add .
-git commit -m "Add API connection with Axios"
+RAILS_ENV=test bundle exec rake rswag:specs:swaggerize
 ```
+
+---
+
+## Step 6: 統一レスポンス形式
+
+### 成功レスポンス
+
+```json
+{
+  "data": {
+    "id": 1,
+    "name": "プロジェクト名",
+    "status": "active"
+  }
+}
+```
+
+### 一覧レスポンス
+
+```json
+{
+  "data": [
+    { "id": 1, "name": "プロジェクト1" },
+    { "id": 2, "name": "プロジェクト2" }
+  ],
+  "meta": {
+    "currentPage": 1,
+    "totalPages": 5,
+    "totalCount": 100,
+    "perPage": 25
+  }
+}
+```
+
+### エラーレスポンス
+
+```json
+{
+  "error": {
+    "code": "validation_error",
+    "message": "Validation failed",
+    "details": {
+      "name": ["can't be blank"]
+    }
+  }
+}
+```
+
+---
+
+## Step 7: シリアライザー実装
+
+**app/serializers/user_serializer.rb:**
+```ruby
+# frozen_string_literal: true
+
+class UserSerializer < BaseSerializer
+  identifier :id
+  fields :email, :name, :role
+end
+```
+
+**app/serializers/project_serializer.rb:**
+```ruby
+# frozen_string_literal: true
+
+class ProjectSerializer < BaseSerializer
+  identifier :id
+  fields :name, :description, :status
+
+  association :owner, blueprint: UserSerializer
+
+  field :tasks_count do |project|
+    project.tasks.count
+  end
+
+  view :list do
+    excludes :description
+  end
+
+  view :detail do
+    association :tasks, blueprint: TaskSerializer
+  end
+end
+```
+
+**app/serializers/task_serializer.rb:**
+```ruby
+# frozen_string_literal: true
+
+class TaskSerializer < BaseSerializer
+  identifier :id
+  fields :title, :description, :status, :priority, :due_date
+
+  field :project_id do |task|
+    task.project_id
+  end
+
+  association :assignee, blueprint: UserSerializer
+
+  view :list do
+    excludes :description
+  end
+end
+```
+
+---
+
+## Step 8: コントローラー実装
+
+**app/controllers/api/v1/projects_controller.rb:**
+```ruby
+# frozen_string_literal: true
+
+module Api
+  module V1
+    class ProjectsController < BaseController
+      before_action :authenticate!
+      before_action :set_project, only: %i[show update destroy]
+
+      def index
+        projects = ProjectRepository.for_user(current_user)
+        projects = apply_filters(projects)
+
+        pagy, records = pagy(projects, limit: pagination_params[:per_page])
+
+        render_success(
+          ProjectSerializer.render_as_hash(records, view: :list),
+          meta: pagination_meta(pagy)
+        )
+      end
+
+      def show
+        render_success(ProjectSerializer.render_as_hash(@project, view: :detail))
+      end
+
+      def create
+        result = CreateProjectService.call(user: current_user, params: project_params)
+
+        if result.success?
+          render_created(ProjectSerializer.render_as_hash(result.data))
+        else
+          raise result.error
+        end
+      end
+
+      def update
+        result = UpdateProjectService.call(
+          project: @project,
+          params: project_params,
+          user: current_user
+        )
+
+        if result.success?
+          render_success(ProjectSerializer.render_as_hash(result.data))
+        else
+          raise result.error
+        end
+      end
+
+      def destroy
+        authorize @project
+        @project.destroy!
+        render_no_content
+      end
+
+      private
+
+      def set_project
+        @project = ProjectRepository.find_for_user(params[:id], current_user)
+      end
+
+      def project_params
+        params.require(:project).permit(:name, :description, :status)
+      end
+
+      def apply_filters(scope)
+        scope = scope.where(status: params[:status]) if params[:status].present?
+        scope = scope.search(params[:q]) if params[:q].present?
+        scope
+      end
+
+      def pagination_params
+        {
+          page: params.fetch(:page, 1).to_i,
+          per_page: [params.fetch(:per_page, 25).to_i, 100].min
+        }
+      end
+    end
+  end
+end
+```
+
+---
+
+## Step 9: API ドキュメント確認
+
+```bash
+rails server
+```
+
+ブラウザで `http://localhost:3000/api-docs` にアクセスします。
+
+---
+
+## Step 10: HTTP ステータスコード
+
+| コード | 用途 |
+|--------|------|
+| 200 OK | 取得・更新成功 |
+| 201 Created | 作成成功 |
+| 204 No Content | 削除成功 |
+| 400 Bad Request | リクエスト形式エラー |
+| 401 Unauthorized | 認証エラー |
+| 403 Forbidden | 認可エラー |
+| 404 Not Found | リソースなし |
+| 422 Unprocessable Entity | バリデーションエラー |
+| 429 Too Many Requests | レート制限 |
+| 500 Internal Server Error | サーバーエラー |
 
 ---
 
@@ -402,27 +578,23 @@ git commit -m "Add API connection with Axios"
 
 このレッスンでは以下を学びました：
 
-- CORSの概念と必要性
-- rack-corsを使ったRails側のCORS設定
-- Axiosの導入とAPI設定
-- 環境変数の管理
-- useStateとuseEffectを使ったデータフェッチ
-- ReactからRails APIへの接続
-
-これでフロントエンドとバックエンドが繋がりました！次のレッスンからは、本格的な機能を実装していきます。
+- **RESTful API 設計**: Richardson 成熟度モデル
+- **OpenAPI 仕様**: rswag による自動ドキュメント生成
+- **統一レスポンス形式**: 一貫したデータ構造
+- **シリアライザー**: Blueprinter による JSON 構築
 
 ---
 
 ## チャレンジ課題
 
-1. API接続に失敗した場合、3秒後に再試行するリトライ機能を実装してみましょう
+1. **タスク API**: `/api/v1/projects/:project_id/tasks` を作成してください
 
-2. ローディング中にスピナーアニメーションを表示してみましょう
+2. **検索 API**: 全文検索エンドポイントを設計してください
 
-3. APIからのレスポンスに含まれるtimestampを、日本語の日付形式で表示してみましょう
+3. **バッチ操作**: 複数リソースの一括更新 API を設計してください
 
 ---
 
 ## 次のレッスン
 
-[Lesson 5: Userモデルとバックエンド認証](./lesson-05.md)
+[Lesson 5: セキュリティ基盤](./lesson-05.md)
